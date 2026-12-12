@@ -1,5 +1,9 @@
 use std::path::PathBuf;
 
+// DAYLOOP_HOME is process-wide, including unit tests in different modules.
+#[cfg(test)]
+pub(crate) static TEST_HOME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Data directory. Never requires admin rights:
 /// - DAYLOOP_HOME if set
 /// - %LOCALAPPDATA%\dayloop on Windows

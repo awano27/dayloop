@@ -29,7 +29,17 @@ use rules::{event_prep_hit, mail_hit};
 pub trait Source {
     fn name(&self) -> &'static str;
     fn mails(&self, since: DateTime<Local>) -> Result<Vec<MailItem>>;
+    /// Include events already in progress on the first day. Both dates are local and inclusive.
     fn events(&self, from: NaiveDate, to: NaiveDate) -> Result<Vec<CalendarItem>>;
+}
+
+/// Compare local calendar days without assuming a day always lasts 24 hours.
+/// An event ending exactly at midnight occupies none of the new day.
+pub(crate) fn overlaps_days(event: &CalendarItem, from: NaiveDate, to: NaiveDate) -> bool {
+    from <= to
+        && event.start < event.end
+        && event.start.date_naive() <= to
+        && event.end.naive_local() > from.and_time(chrono::NaiveTime::MIN)
 }
 
 #[derive(Debug, Clone)]
@@ -106,11 +116,23 @@ pub fn ingest(
     let mails = src.mails(since)?;
     let from = now.date_naive();
     let to = from + Duration::days(1);
-    let cals = src.events(from, to)?;
+    let mut cals = src.events(from, to)?;
+    cals.retain(|c| overlaps_days(c, from, to));
 
     let mut added = 0usize;
     let mut skipped = 0usize;
     for m in &mails {
+        if !dry_run {
+            crate::followup::detect(
+                store,
+                &format!("{}-mail", src.name()),
+                &m.entry_id,
+                &m.sender_name,
+                &m.subject,
+                &m.received_at.to_rfc3339(),
+                None,
+            )?;
+        }
         let Some(hit) = mail_hit(m, cfg) else {
             continue;
         };
@@ -159,26 +181,22 @@ pub fn ingest(
         }
     }
 
-    let mut event_count = 0usize;
-    for day in [from, to] {
-        let ds = day.format("%Y-%m-%d").to_string();
-        let evs: Vec<Event> = cals
-            .iter()
-            .filter(|c| c.start.date_naive() == day)
-            .map(|c| calendar_to_event(c, src.name(), &ds))
-            .collect();
-        event_count += evs.len();
-        if dry_run {
-            for e in &evs {
-                println!("  [event] {} {}", e.start, e.subject);
-            }
-            continue;
+    if dry_run {
+        for c in &cals {
+            println!("  [event] {} {}", c.start.to_rfc3339(), c.subject);
         }
-        store.upsert_events(&ds, evs)?;
-        markdown::export_if_open(store, &ds)?;
-    }
+    } else {
+        for day in [from, to] {
+            let ds = day.to_string();
+            let evs = cals
+                .iter()
+                .filter(|c| overlaps_days(c, day, day))
+                .map(|c| calendar_to_event(c, src.name(), day))
+                .collect();
+            store.upsert_events(&ds, evs)?;
+            markdown::export_if_open(store, &ds)?;
+        }
 
-    if !dry_run {
         let today = now.format("%Y-%m-%d").to_string();
         crate::graph::apply_known_candidates(store, &today)?;
         crate::jev::grow_if_configured(store, &today)?;
@@ -189,16 +207,24 @@ pub fn ingest(
         ok: true,
         candidates_added: added,
         candidates_skipped: skipped,
-        events: event_count,
+        events: cals.len(),
         files_processed: 0,
         files_failed: 0,
         error: None,
     })
 }
 
-fn calendar_to_event(c: &CalendarItem, source: &str, date: &str) -> Event {
+fn calendar_to_event(c: &CalendarItem, source: &str, date: NaiveDate) -> Event {
+    // entry_id is a global primary key. Keep the original for prep references
+    // on the start day, and avoid replacing that row when saving later days.
+    // Preserve the true end instant for meeting observations.
+    let entry_id = if date == c.start.date_naive() {
+        c.entry_id.clone()
+    } else {
+        format!("dayloop:continuation:{date}:{}", c.entry_id)
+    };
     Event {
-        entry_id: c.entry_id.clone(),
+        entry_id,
         date: date.to_string(),
         start: c.start.to_rfc3339(),
         end: c.end.to_rfc3339(),
@@ -212,6 +238,11 @@ fn calendar_to_event(c: &CalendarItem, source: &str, date: &str) -> Event {
 }
 
 pub fn run_outlook(store: &Store, cfg: &Config, since: Option<&str>, dry_run: bool) -> SyncResult {
+    if !crate::privacy::allows("outlook") {
+        let mut result = counted("outlook", 0);
+        result.fail("privacy", "Outlook は未許可です");
+        return result;
+    }
     let since_dt = match parse_since(since, cfg.intake.lookback_days) {
         Ok(d) => d,
         Err(e) => {
@@ -313,27 +344,28 @@ pub fn run_fixture(store: &Store, dir: &std::path::Path, cfg: &Config) -> Result
 
 pub fn sync_all(store: &Store, cfg: &Config) -> Vec<SyncResult> {
     let mut out = Vec::new();
-    if cfg.intake.outlook {
-        let outlook = run_outlook(store, cfg, None, false);
-        if outlook.ok {
-            out.push(outlook);
-        } else if crate::chat::token().is_some() {
-            out.push(outlook);
-            out.push(run_graph(store, cfg));
-        } else {
-            out.push(outlook);
+    let permissions = crate::privacy::current();
+    let allowed = |name: &str| permissions.sources.contains(name);
+    if allowed("outlook") && cfg.intake.outlook {
+        out.push(run_outlook(store, cfg, None, false));
+    }
+    if allowed("graph") && !out.iter().any(|s| s.ok) {
+        out.push(run_graph(store, cfg));
+    }
+    for (name, run) in [
+        ("github", run_github as fn(&Store) -> Option<SyncResult>),
+        ("jira", run_jira),
+        ("teams", run_teams),
+        ("devops", run_devops),
+    ] {
+        if allowed(name) {
+            out.push(run(store).unwrap_or_else(|| {
+                let mut result = counted(name, 0);
+                result.fail("credentials", "接続に必要な設定がありません");
+                result
+            }));
         }
     }
-    out.extend(
-        [
-            run_github(store),
-            run_jira(store),
-            run_teams(store),
-            run_devops(store),
-        ]
-        .into_iter()
-        .flatten(),
-    );
     if let Some(inbox) = run_inbox(store) {
         out.push(inbox);
     }
@@ -676,8 +708,8 @@ fn run_teams(store: &Store) -> Option<SyncResult> {
     run_adapter(
         "teams",
         crate::chat::token().is_some(),
-        crate::chat::fetch_recent,
-        |items| chat_live::ingest_report(store, &items),
+        crate::chat::fetch_batch,
+        |batch| chat_live::ingest_batch(store, &batch),
     )
 }
 

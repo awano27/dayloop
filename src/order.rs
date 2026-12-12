@@ -136,9 +136,10 @@ fn apply_saved_first_tie(
 
 pub fn next_open(store: &Store, date: &str) -> Result<Option<Task>> {
     let blocked = crate::commitment::blocked_task_ids(store)?;
-    Ok(day_tasks(store, date)?
-        .into_iter()
-        .find(|t| t.state.is_open() && !blocked.contains(&t.id)))
+    let tasks = day_tasks(store, date)?;
+    let events = store.events_for_day(date)?;
+    let plan = crate::capacity::calculate(date,&tasks,&events,&blocked,chrono::Local::now().naive_local(),&crate::config::load().schedule)?;
+    Ok(plan.first(&tasks,&blocked).cloned())
 }
 
 /// Apply observed completion and known graph edges, then return the first task
@@ -147,8 +148,7 @@ pub fn prepare_next(store: &Store, date: &str) -> Result<Option<Task>> {
     crate::intake::link(store);
     let cfg = crate::config::load();
     let map = crate::observe::load_map(&cfg.observe)?;
-    let now = chrono::Local::now().format("%H:%M").to_string();
-    crate::observe::apply_day(store, date, &map, &now)?;
+    crate::observe::apply_day(store, date, &map, chrono::Utc::now())?;
     crate::graph::apply_known_tasks(store, date)?;
     crate::jev::grow_if_configured(store, date)?;
     next_open(store, date)

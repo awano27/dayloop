@@ -131,7 +131,7 @@ pub fn judge_visible(
         jev::decide_step(store, &key, &state, &["keep", "skip"], decider, floor)?
     } else {
         let choices = vec!["keep".to_string(), "skip".to_string()];
-        match decider.decide(&state, &choices) {
+        match decider.decide_for(jev::Input::Browser, &state, &choices) {
             JevOutcome::Answer { choice, confidence }
                 if confidence >= floor && choices.contains(&choice) =>
             {
@@ -196,13 +196,18 @@ pub fn keep_message(outcome: &JevOutcome, text: &str, keywords: &[String]) -> bo
 
 pub fn run(store: &Store, site: &str) -> Result<usize> {
     let url = site_url(site)?;
+    if !crate::privacy::allows(&format!("web-{site}")) {
+        println!("web-{site} の取込は許可されていないため、ブラウザを起動しません。");
+        return Ok(0);
+    }
+    let cfg = crate::config::load();
     let mut page = Browser::launch()?;
     page.navigate(url)?;
     let mut opened = 0usize;
     let mut added = 0usize;
     let mut decider = HttpDecider {
-        route: jev::route_of(""),
-        timeout_ms: 4000,
+        route: jev::route_of(&cfg.jev.route),
+        timeout_ms: cfg.jev.timeout_ms,
     };
     let mut announced = false;
     let mut items = Vec::new();
@@ -228,7 +233,8 @@ pub fn run(store: &Store, site: &str) -> Result<usize> {
             return Ok(0);
         }
     }
-    let keywords = crate::config::load().intake.keywords;
+    let keywords = cfg.intake.keywords;
+    let floor = cfg.jev.commit_confidence.unwrap_or(jev::DEFAULT_FLOOR).max(jev::DEFAULT_FLOOR);
     let limit = MAX_OPENS.min(items.len());
     for index in 0..limit {
         let Some(item) = items.iter().find(|item| item.index == index).cloned() else {
@@ -247,7 +253,6 @@ pub fn run(store: &Store, site: &str) -> Result<usize> {
         std::thread::sleep(std::time::Duration::from_secs(2));
         let body = page.read_pane().unwrap_or_default();
         let evidence = format!("{subject}\n{body}");
-        let floor = crate::config::load().jev.commit_confidence.unwrap_or(jev::DEFAULT_FLOOR);
         let identity = item_identity(item.identity.as_deref(), &subject, &body);
         let (keep, via) = judge_visible(
             store,
@@ -321,7 +326,7 @@ impl Browser {
             )?;
         }
         let ws = wait_page(port)?;
-        let (socket, _) = tungstenite::connect(ws)?;
+        let (socket, _) = tungstenite::client::connect_with_config(ws, None, 0)?;
         Ok(Self { socket, next_id: 1 })
     }
 
@@ -394,13 +399,17 @@ impl Browser {
 
 fn wait_page(port: u16) -> Result<String> {
     let url = format!("http://127.0.0.1:{port}/json/list");
+    let prefix = format!("ws://127.0.0.1:{port}/devtools/page/");
+    let local = ureq::AgentBuilder::new().redirects(0).build();
     for _ in 0..25 {
-        if let Ok(response) = ureq::get(&url).call() {
+        if let Ok(response) = local.get(&url).call() {
             if let Ok(text) = response.into_string() {
                 if let Ok(Value::Array(pages)) = serde_json::from_str::<Value>(&text) {
                     if let Some(ws) = pages.iter().find_map(|page| {
                         if page.get("type").and_then(|v| v.as_str()) == Some("page") {
-                            page.get("webSocketDebuggerUrl").and_then(|v| v.as_str()).map(str::to_string)
+                            page.get("webSocketDebuggerUrl").and_then(|v| v.as_str())
+                                .filter(|ws| ws.starts_with(&prefix))
+                                .map(str::to_string)
                         } else {
                             None
                         }
@@ -482,9 +491,7 @@ const READ_JS: &str = r#"(() => {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, MutexGuard};
-
-    static HOME_LOCK: Mutex<()> = Mutex::new(());
+    use std::sync::MutexGuard;
 
     struct TestHome {
         dir: std::path::PathBuf,
@@ -494,7 +501,7 @@ mod tests {
 
     impl TestHome {
         fn new() -> Self {
-            let lock = HOME_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+            let lock = crate::paths::TEST_HOME.lock().unwrap_or_else(|err| err.into_inner());
             let dir = std::env::temp_dir().join(format!("dayloop-browse-{}", ulid::Ulid::new()));
             std::fs::create_dir_all(&dir).unwrap();
             let previous = std::env::var("DAYLOOP_HOME").ok();
@@ -546,6 +553,29 @@ mod tests {
         assert!(keep_message(&JevOutcome::Unavailable, "お願い 確認", &["お願い".into()]));
         let items = vec![PageItem { index: 0, label: "見積の確認".into(), identity: None }];
         assert_eq!(choices(&items), vec!["open:0".to_string(), "stop".to_string()]);
+    }
+
+    #[test]
+    fn browser_body_is_tagged_and_local_keywords_work_without_ai() {
+        struct Unavailable;
+        impl Decider for Unavailable {
+            fn decide(&mut self, _: &str, _: &[String]) -> JevOutcome {
+                panic!("must classify browser evidence as body text")
+            }
+            fn decide_for(&mut self, input: jev::Input, _: &str, _: &[String]) -> JevOutcome {
+                assert_eq!(input, jev::Input::Browser);
+                JevOutcome::Unavailable
+            }
+        }
+        let home = TestHome::new();
+        let store = home.store();
+        for identity in [None, Some("example")] {
+            let result = judge_visible(
+                &store, "gmail", "確認をお願いします", identity, &["お願い".into()],
+                &mut Unavailable, 0.7,
+            ).unwrap();
+            assert_eq!(result, (true, "キーワード"));
+        }
     }
 
     #[test]

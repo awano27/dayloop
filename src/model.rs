@@ -9,6 +9,7 @@ pub enum State {
     InProgress,
     Done,
     NotDone,
+    Waiting,
     Carried,
     Dropped,
 }
@@ -21,6 +22,7 @@ impl State {
             State::InProgress => "in_progress",
             State::Done => "done",
             State::NotDone => "not_done",
+            State::Waiting => "waiting",
             State::Carried => "carried",
             State::Dropped => "dropped",
         }
@@ -33,6 +35,7 @@ impl State {
             "in_progress" => State::InProgress,
             "done" => State::Done,
             "not_done" => State::NotDone,
+            "waiting" => State::Waiting,
             "carried" => State::Carried,
             "dropped" => State::Dropped,
             _ => return None,
@@ -46,6 +49,7 @@ impl State {
             State::InProgress => "進行中",
             State::Done => "完了",
             State::NotDone => "未完了",
+            State::Waiting => "相手待ち継続",
             State::Carried => "持ち越し",
             State::Dropped => "取り下げ",
         }
@@ -59,7 +63,7 @@ impl State {
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
-            State::Done | State::NotDone | State::Carried | State::Dropped
+            State::Done | State::NotDone | State::Waiting | State::Carried | State::Dropped
         )
     }
 
@@ -68,7 +72,7 @@ impl State {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct Task {
     pub id: String,
     pub title: String,
@@ -99,7 +103,7 @@ pub struct Day {
     pub retro_note: Option<String>,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct Candidate {
     pub id: String,
     pub title: String,

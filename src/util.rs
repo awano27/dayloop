@@ -62,3 +62,9 @@ pub fn short(id: &str) -> &str {
 pub fn hhmm(ts: &str) -> &str {
     ts.get(11..16).unwrap_or(ts)
 }
+
+pub fn local_datetime(ts: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(ts)
+        .map(|d| d.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|_| ts.to_string())
+}

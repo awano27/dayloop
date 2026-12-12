@@ -592,3 +592,715 @@ fn old_reply_without_explicit_schedule_preserves_newer_manual_schedule() {
     assert_eq!(c["status"], "replied");
     assert_eq!(c["next_check"], "2099-03-01T00:00:00.000000000Z");
 }
+
+#[test]
+fn reminder_boundary_restart_sleep_snooze_and_reschedule() {
+    use dayloop::reminders::{snooze, tick};
+    let h = Home::new();
+    let store = h.store();
+    let c = register(&store, "notice", json!({}));
+    let now = chrono::DateTime::parse_from_rfc3339("2099-01-05T12:00:00+09:00")
+        .unwrap()
+        .to_utc();
+    let minute = chrono::Duration::minutes(1);
+    assert_eq!(tick(&store, "file", now - minute).unwrap(), 0);
+    assert_eq!(tick(&store, "none", now).unwrap(), 0);
+    assert_eq!(tick(&store, "file", now).unwrap(), 1);
+    assert_eq!(tick(&h.store(), "file", now + minute).unwrap(), 0);
+    snooze(&store, c["id"].as_str(), 30, now).unwrap();
+    assert_eq!(tick(&store, "file", now + minute * 29).unwrap(), 0);
+    assert_eq!(tick(&store, "file", now + minute * 30).unwrap(), 1);
+    dispatch(&store,"commitment_check",&json!({"op_id":"notice-defer","commitment_id":c["id"],
+        "expected_revision":1,"confirmed":true,"action":"defer","next_check":"2099-01-05T13:00:00+09:00",
+        "evidence":"new time"})).unwrap();
+    snooze(&store, None, 90, now).unwrap();
+    assert_eq!(tick(&store, "file", now + minute * 61).unwrap(), 0);
+    assert_eq!(tick(&h.store(), "file", now + minute * 200).unwrap(), 1);
+    assert_eq!(tick(&store, "file", now + minute * 201).unwrap(), 0);
+    let text = std::fs::read_to_string(dayloop::paths::notify_file_path()).unwrap();
+    assert_eq!(text.lines().count(), 3);
+    assert!(text.contains("レビュー依頼"));
+    assert_eq!(
+        commitment::due_count(&store, "2099-01-05T14:00:00+09:00").unwrap(),
+        1
+    );
+}
+
+#[test]
+fn failed_reminder_retries_and_settled_promises_are_quiet() {
+    let h = Home::new();
+    let s = h.store();
+    let c = register(&s, "notice", json!({}));
+    let now = chrono::DateTime::parse_from_rfc3339("2099-01-05T14:00:00+09:00")
+        .unwrap()
+        .to_utc();
+    let path = dayloop::paths::notify_file_path();
+    std::fs::create_dir(&path).unwrap();
+    assert!(dayloop::reminders::tick(&s, "file", now).is_err());
+    std::fs::remove_dir(path).unwrap();
+    assert_eq!(dayloop::reminders::tick(&s, "file", now).unwrap(), 1);
+    dayloop::reminders::snooze(&s, c["id"].as_str(), 0, now).unwrap();
+    dispatch(
+        &s,
+        "commitment_check",
+        &json!({"op_id":"notice-settle","commitment_id":c["id"],
+        "expected_revision":1,"confirmed":true,"action":"settle","evidence":"finished"}),
+    )
+    .unwrap();
+    assert_eq!(dayloop::reminders::tick(&s, "file", now).unwrap(), 0);
+}
+
+#[test]
+fn privacy_scopes_destinations_and_audit_are_separate() {
+    use dayloop::{jev, privacy};
+    let h = Home::new();
+    let mut p = privacy::Permissions::default();
+    p.sources.insert("github".into());
+    p.save().unwrap();
+    assert!(privacy::allows("github"));
+    assert!(!privacy::allows("teams"));
+    assert!(!privacy::ai_allowed("", false));
+    p.ai_endpoint = Some(jev::TYPESAFE_ROUTE.into());
+    p.save().unwrap();
+    assert!(privacy::ai_allowed("", false));
+    assert!(!privacy::ai_allowed("", true));
+    assert!(!privacy::ai_allowed("https://example.invalid", false));
+    p.body = true;
+    p.save().unwrap();
+    assert!(privacy::ai_allowed("", true));
+    privacy::log_ai("title", "attempt").unwrap();
+    let history = privacy::history().unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0]["destination"], "https://api.typesafe.ai");
+    assert_eq!(history[0].as_object().unwrap().len(), 4);
+    std::fs::write(h.dir.join("permissions.toml"), "bad").unwrap();
+    assert!(!privacy::ai_allowed("", false));
+    assert!(!privacy::allows("github"));
+}
+
+#[test]
+fn remaining_time_packs_work_without_rewriting_the_ledger() {
+    use chrono::{Local, TimeZone};
+    use dayloop::{capacity, config::Schedule, model::Event};
+    let h = Home::new();
+    let store = h.store();
+    let date = "2026-12-14";
+    let now = Local.with_ymd_and_hms(2026, 12, 14, 16, 0, 0).unwrap();
+    let task = |s: &str, m| {
+        store
+            .add_task(s, None, m, "manual", None, Some(date))
+            .unwrap()
+    };
+    let tasks = [
+        task("長い作業", Some(90)),
+        task("短い作業", Some(30)),
+        task("報告", Some(45)),
+        task("未見積", None),
+        task("待ち", Some(60)),
+    ];
+    let event = |a: &str, b: &str| Event {
+        entry_id: a.into(),
+        date: date.into(),
+        start: a.into(),
+        end: b.into(),
+        subject: "test".into(),
+        location: None,
+        organizer: None,
+        is_organizer: false,
+        source: "fixture".into(),
+        synced_at: date.into(),
+    };
+    let events = [
+        event("09:00", "10:00"),
+        event("16:30", "16:50"),
+        event("16:35", "17:15"),
+        event("bad", "end"),
+    ];
+    let blocked = vec![tasks[4].id.clone()];
+    let calc = |events: &[Event], at| {
+        capacity::calculate(date, &tasks, events, &blocked, at, &Schedule::default()).unwrap()
+    };
+    let p = calc(&events, now.naive_local());
+    assert_eq!((p.free_min, p.busy_min, p.largest_gap_min), (75, 45, 45));
+    assert_eq!(
+        (
+            p.estimated_min,
+            p.shortage_min,
+            p.waiting_count,
+            p.invalid_events
+        ),
+        (165, 90, 1, 1)
+    );
+    assert_eq!(p.unestimated, [tasks[3].id.clone()]);
+    assert_eq!(p.overflow, [tasks[0].id.clone()]);
+    assert_eq!(p.first(&tasks, &blocked).unwrap().id, tasks[1].id);
+    assert_eq!(p.slots[1].start, "17:15");
+    assert_eq!(p.slots[1].end, "18:00");
+    assert_eq!(calc(&[], now.naive_local()).free_min, 120);
+    assert_eq!(
+        calc(&[], now.naive_local() + chrono::Duration::hours(3)).free_min,
+        0
+    );
+    let overnight = event(
+        &now.to_utc().to_rfc3339(),
+        &(now + chrono::Duration::hours(10)).to_rfc3339(),
+    );
+    assert_eq!(calc(&[overnight], now.naive_local()).free_min, 0);
+    assert_eq!(store.open_tasks_for_day(date).unwrap().len(), 5);
+}
+
+#[test]
+fn followup_draft_is_read_only_and_manual_reply_is_atomic() {
+    use dayloop::followup::{draft, record_reply};
+    let h = Home::new();
+    let s = h.store();
+    let c = register(&s, "reply-manual", json!({}));
+    let before = dispatch(&s, "commitment_list", &json!({})).unwrap();
+    let text = draft(&s, c["id"].as_str().unwrap()).unwrap();
+    assert_eq!(text["sent"], false);
+    assert!(text["draft"].as_str().unwrap().contains("レビュー依頼"));
+    let mut args = json!({"op_id":"reply-op","confirmed":true,"commitment_id":c["id"],"expected_revision":9,
+        "occurred_at":chrono::Utc::now().to_rfc3339(),"evidence":"received feedback"});
+    assert!(record_reply(&s, &args).is_err());
+    assert_eq!(dispatch(&s, "commitment_list", &json!({})).unwrap(), before);
+    args["expected_revision"] = json!(1);
+    let result = record_reply(&s, &args).unwrap();
+    assert_eq!(result["commitment"]["status"], "replied");
+    assert_eq!(result, record_reply(&s, &args).unwrap());
+    assert!(draft(&s, c["id"].as_str().unwrap()).is_err());
+}
+
+#[test]
+fn local_detection_needs_identity_time_and_context_and_preserves_ambiguity() {
+    use dayloop::followup::detect;
+    let h = Home::new();
+    let store = h.store();
+    let c = register(
+        &store,
+        "one",
+        json!({"counterparty":"田中さん","request":"見積書の回答"}),
+    );
+    let at = (chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339();
+    let ingest = |id: &str, from: &str, title: &str, when: &str| {
+        detect(&store, "fixture-mail", id, from, title, when, None)
+    };
+    assert!(!ingest("wrong-sender", "佐藤", "RE: 見積書", &at).unwrap());
+    assert!(!ingest("wrong-time", "田中", "RE: 見積書", "2020-01-01T00:00:00Z").unwrap());
+    assert!(!ingest("wrong-title", "田中", "RE: 設計書", &at).unwrap());
+    assert!(ingest("unique", "田中", "RE: 見積書", &at).unwrap());
+    assert!(!ingest("unique", "田中", "RE: 見積書", &at).unwrap());
+    assert!(ingest("unique", "田中", "RE: 見積書（修正版）", &at).is_err());
+    register(
+        &store,
+        "two",
+        json!({"counterparty":"田中","request":"見積書の回答"}),
+    );
+    assert!(ingest("ambiguous", "田中", "RE: 見積書", &at).unwrap());
+    let list = dispatch(&store, "commitment_list", &json!({})).unwrap();
+    let updates = list["pending_updates"].as_array().unwrap();
+    assert_eq!(updates.len(), 2);
+    assert_eq!(
+        updates
+            .iter()
+            .find(|u| u["external_id"] == "unique")
+            .unwrap()["commitment_id"],
+        c["id"]
+    );
+    assert!(updates
+        .iter()
+        .find(|u| u["external_id"] == "ambiguous")
+        .unwrap()["commitment_id"]
+        .is_null());
+    assert!(list["commitments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| c["status"] == "waiting"));
+}
+
+#[test]
+fn mail_and_teams_propose_replies_without_completing_work() {
+    use dayloop::{chat, graph_office, intake};
+    let h = Home::new();
+    let s = h.store();
+    let task = s
+        .add_task(
+            "レビュー結果を反映",
+            None,
+            None,
+            "manual",
+            None,
+            Some("2099-01-05"),
+        )
+        .unwrap();
+    let c = register(
+        &s,
+        "mail",
+        json!({"request":"見積書","counterparty":"田中","blocked_task_ids":[task.id]}),
+    );
+    let now = chrono::Local::now();
+    let at = (now + chrono::Duration::seconds(1)).to_rfc3339();
+    let messages = json!({"value":[{"id":"msg1","receivedDateTime":at,"subject":"RE: 見積書",
+        "from":{"emailAddress":{"name":"田中"}}}]});
+    let mails = graph_office::parse_messages(&messages.to_string()).unwrap();
+    let loaded = graph_office::Loaded {
+        mails,
+        events: vec![],
+    };
+    for dry_run in [true, false, false] {
+        intake::ingest(
+            &s,
+            &loaded,
+            &Default::default(),
+            now - chrono::Duration::days(1),
+            now,
+            dry_run,
+        )
+        .unwrap();
+        assert_eq!(
+            commitment::due_count(&s, &at).unwrap(),
+            usize::from(!dry_run)
+        );
+    }
+    let batch = chat::parse_batch(
+        &json!({"value":[{"id":"19:chat","topic":"見積書",
+        "lastMessagePreview":{"id":"m1","from":{"user":{"displayName":"田中"}},
+          "createdDateTime":at,"body":{"content":"見積書をお送りします","contentType":"text"}}}]})
+        .to_string(),
+    )
+    .unwrap();
+    intake::chat_live::ingest_with_replies(&s, &batch).unwrap();
+    let list = dispatch(&s, "commitment_list", &json!({})).unwrap();
+    assert_eq!(
+        list["pending_updates"].as_array().unwrap().len(),
+        2,
+        "{list}"
+    );
+    assert_eq!(list["commitments"][0]["status"], "waiting");
+    assert_eq!(list["pending_updates"][0]["commitment_id"], c["id"]);
+    assert_eq!(s.get_task(&task.id).unwrap().state, State::Planned);
+}
+
+#[test]
+fn rules_expose_reuse_allow_pause_and_count_only_reviewed_errors() {
+    use dayloop::{graph, learning, util};
+    let h = Home::new();
+    let s = h.store();
+    let date = util::today();
+    let task = |day: &str| {
+        s.add_task("朝の確認", None, None, "manual", None, Some(day))
+            .unwrap()
+    };
+    let first = task("2020-01-06");
+    s.transition(&first.id, State::InProgress, None, None)
+        .unwrap();
+    let second = task(&date);
+    assert_eq!(graph::apply_known_tasks(&s, &date).unwrap(), 1);
+    assert_eq!(graph::apply_known_tasks(&s, &date).unwrap(), 0);
+    let v = learning::view(&s, &date).unwrap();
+    assert_eq!(v["metrics"]["reuse"], 1);
+    assert!(v["metrics"]["error_pct"].is_null());
+    assert_eq!(v["activity"][0]["entity_id"], second.id);
+    let r = v["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["kind"] == "title")
+        .unwrap();
+    let feedback = json!({"activity_id":v["activity"][0]["id"],"correct":false,"confirmed":true});
+    learning::review(&s, &feedback).unwrap();
+    assert!(learning::review(&s, &feedback).is_err());
+    let mut change = json!({"confirmed":true,"edge_id":r["edge_id"],"support":r["support"],"choice":"done","reason":"要確認"});
+    assert!(learning::edit(&s, &change).is_err());
+    change["choice"] = json!("ask");
+    learning::edit(&s, &change).unwrap();
+    assert!(learning::edit(&s, &change).is_err());
+    let newer = task(&date);
+    assert_eq!(graph::apply_known_tasks(&s, &date).unwrap(), 0);
+    assert_eq!(s.get_task(&newer.id).unwrap().state, State::Planned);
+    assert_eq!(s.get_task(&second.id).unwrap().state, State::InProgress);
+    let view = learning::view(&s, &date).unwrap();
+    assert_eq!(view["metrics"]["reviewed"], 1);
+    assert_eq!(view["metrics"]["error_pct"], 100);
+    assert_eq!(view["metrics"]["edit"], 1);
+    assert_eq!(view["metrics"]["correction_pct"], 100);
+    s.transition(&newer.id, State::Dropped, Some("不要"), None)
+        .unwrap();
+    let fresh = task(&date);
+    assert_eq!(graph::apply_known_tasks(&s, &date).unwrap(), 0);
+    assert_eq!(s.get_task(&fresh.id).unwrap().state, State::Planned);
+    assert!(view["inactive"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|x| x["edge_id"] == r["edge_id"]));
+}
+
+#[test]
+fn ai_decisions_report_confidence_and_obey_minimum_and_completion_guards() {
+    use dayloop::{jev, learning, util};
+    struct Fixed(&'static str, f64);
+    impl jev::Decider for Fixed {
+        fn decide(&mut self, _: &str, _: &[String]) -> jev::JevOutcome {
+            jev::JevOutcome::Answer {
+                choice: self.0.into(),
+                confidence: self.1,
+            }
+        }
+    }
+    let h = Home::new();
+    let s = h.store();
+    let d = util::today();
+    let t = s
+        .add_task("調査", None, None, "manual", None, Some(&d))
+        .unwrap();
+    assert_eq!(jev::grow(&s, &d, &mut Fixed("done", 0.99), 0.5).unwrap(), 0);
+    assert_eq!(
+        jev::grow(&s, &d, &mut Fixed("start", 0.68), 0.5).unwrap(),
+        0
+    );
+    assert_eq!(s.get_task(&t.id).unwrap().state, State::Planned);
+    assert_eq!(
+        jev::grow(&s, &d, &mut Fixed("start", 0.91), 0.5).unwrap(),
+        1
+    );
+    let v = learning::view(&s, &d).unwrap();
+    assert_eq!(v["metrics"]["jev"], 1);
+    assert_eq!(v["activity"][0]["confidence"], 0.91);
+    assert_eq!(v["metrics"]["jev_reviewed"], 0);
+}
+
+#[test]
+fn new_wait_targets_only_the_selected_branch_and_rejects_finished_ids() {
+    let h = Home::new();
+    let s = h.store();
+    let day = "2026-10-05";
+    let parent = s
+        .add_task("計画", None, None, "manual", None, Some(day))
+        .unwrap();
+    let parts = s
+        .split(&parent.id, &["調べる".into(), "書く".into()], "分ける", day)
+        .unwrap();
+    let c = register(&s, "one", json!({"blocked_task_ids":[parts[0].id]}));
+    assert_eq!(c["blocked_task_ids"], json!([parts[0].id]));
+    s.transition(&parts[1].id, State::Done, None, None).unwrap();
+    assert!(dispatch(&s,"commitment_register",&json!({"op_id":"past","blocked_task_ids":[parts[1].id],
+        "next_check":"2027-09-09T10:00:00+09:00","source":"manual","request":"確認","counterparty":"上司","evidence":"連絡した"})).is_err());
+    let newer = s
+        .split(
+            &parts[0].id,
+            &["調べるA".into(), "調べるB".into()],
+            "詳細化",
+            day,
+        )
+        .unwrap();
+    let ids = commitment::blocked_task_ids(&s).unwrap();
+    assert!(newer.iter().all(|t| ids.contains(&t.id)));
+    assert!(!ids.contains(&parts[1].id));
+}
+
+#[test]
+fn matching_context_alone_does_not_discard_other_work_or_inbox_items() {
+    use dayloop::{graph, learning, util};
+    let h = Home::new();
+    let s = h.store();
+    let day = util::today();
+    let task = |name: &str| {
+        s.add_task(name, None, None, "manual", None, Some(&day))
+            .unwrap()
+    };
+    let a = task("方針A");
+    let b = task("方針B");
+    s.transition(&a.id, State::Dropped, Some("不要"), None)
+        .unwrap();
+    assert_eq!(graph::apply_known_tasks(&s, &day).unwrap(), 0);
+    assert_eq!(s.get_task(&b.id).unwrap().state, State::Planned);
+    let candidate = |name: &str, n: &str| s.add_candidate(name, "mail", Some(n)).unwrap().unwrap();
+    let c = candidate("案内A", "1");
+    let d = candidate("案内B", "2");
+    s.reject_candidate(&c.id).unwrap();
+    assert_eq!(graph::apply_known_candidates(&s, &day).unwrap(), 0);
+    assert_eq!(s.get_candidate(&d.id).unwrap().status, "open");
+    let v = learning::view(&s, &day).unwrap();
+    let r = v["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["kind"] == "title" && r["key"] == "案内A")
+        .unwrap();
+    learning::edit(&s,&json!({"confirmed":true,"edge_id":r["edge_id"],"support":r["support"],"choice":"ask","reason":"確認する"})).unwrap();
+    s.reject_candidate(&candidate("案内A", "3").id).unwrap();
+    let fresh = candidate("案内A", "4");
+    assert_eq!(graph::apply_known_candidates(&s, &day).unwrap(), 0);
+    assert_eq!(s.get_candidate(&fresh.id).unwrap().status, "open");
+}
+
+#[test]
+fn stale_jev_answers_do_not_override_a_human_start_or_order() {
+    use dayloop::{graph, jev, util};
+    let h = Home::new();
+    let s = h.store();
+    let date = util::today();
+    struct Concurrent<'a>(&'a Store, Option<String>);
+    impl jev::Decider for Concurrent<'_> {
+        fn decide(&mut self, _: &str, choices: &[String]) -> jev::JevOutcome {
+            if let Some(id) = self.1.take() {
+                self.0
+                    .transition(&id, State::InProgress, None, None)
+                    .unwrap();
+                return jev::JevOutcome::Answer {
+                    choice: "drop:not_needed".into(),
+                    confidence: 0.99,
+                };
+            }
+            if choices.len() == 2 {
+                graph::record_order(self.0, &choices[0], &choices[1]).unwrap();
+                return jev::JevOutcome::Answer {
+                    choice: choices[1].clone(),
+                    confidence: 0.94,
+                };
+            }
+            jev::JevOutcome::Answer {
+                choice: "ask".into(),
+                confidence: 0.0,
+            }
+        }
+    }
+    let t = s
+        .add_task("手動着手", None, None, "manual", None, Some(&date))
+        .unwrap();
+    let mut decider = Concurrent(&s, Some(t.id.clone()));
+    assert_eq!(jev::grow(&s, &date, &mut decider, 0.7).unwrap(), 0);
+    assert_eq!(s.get_task(&t.id).unwrap().state, State::InProgress);
+    let b = s
+        .add_task("もう一件", None, None, "manual", None, Some(&date))
+        .unwrap();
+    let first = dayloop::order::day_tasks(&s, &date).unwrap()[0]
+        .title
+        .clone();
+    assert_eq!(jev::grow(&s, &date, &mut decider, 0.7).unwrap(), 0);
+    assert_eq!(
+        graph::saved_first(&s, &t.title, &b.title).unwrap(),
+        Some(first)
+    );
+}
+
+#[test]
+fn weekly_stats_compare_real_decisions_handle_zero_and_protect_notes() {
+    use dayloop::{engine, tools};
+    let h = Home::new();
+    let s = h.store();
+    let empty = engine::retro_view(&s, "2020-07-08").unwrap();
+    assert_eq!(empty["from"], "2020-07-06");
+    assert_eq!(empty["previous"]["from"], "2020-06-29");
+    assert!(empty["totals"]["done_rate_pct"].is_null());
+    assert!(empty["totals"]["commitments"]["average_reply_min"].is_null());
+    assert!(empty["totals"]["learning"]["correction_pct"].is_null());
+    assert_eq!(empty["actions"], json!([]));
+    let task = |name: &str, d: &str| {
+        s.add_task(name, Some("2020-07-06"), Some(100), "manual", None, Some(d))
+            .unwrap()
+    };
+    s.transition(&task("前週", "2020-07-02").id, State::Done, None, None)
+        .unwrap();
+    s.transition(&task("作業", "2020-07-07").id, State::Done, None, None)
+        .unwrap();
+    s.carry_over(
+        &task("調査", "2020-07-07").id,
+        "時間不足",
+        "2020-07-13",
+        None,
+    )
+    .unwrap();
+    let t = task("待機", "2020-07-08");
+    register(&s, "review", json!({"blocked_task_ids":[t.id]}));
+    let blockers = commitment::blockers(&s).unwrap();
+    let links = &blockers[&t.id];
+    let pending = tools::dispatch(
+        &s,
+        "continue_waiting",
+        &json!({"id":t.id,"expected_links":links,"confirmed":true}),
+    );
+    assert!(pending.get("error").is_none(), "{pending}");
+    let report = tools::dispatch(&s, "retro_week", &json!({"date":"2020-07-12"}));
+    assert_eq!(report["totals"]["waiting"], 1, "{report}");
+    assert_eq!(report["totals"]["done_rate_pct"], 50);
+    assert_eq!(report["totals"]["overdue"], 3);
+    assert_eq!(report["previous"]["totals"]["done_rate_pct"], 100);
+    assert!(report["actions"].to_string().contains("90分"));
+    let mut args = json!({"date":"2020-07-12","note":"午前に調査","confirmed":true});
+    assert_eq!(
+        tools::dispatch(&s, "save_retro_note", &args)["note"],
+        "午前に調査"
+    );
+    args["note"] = json!("古い画面から更新");
+    assert!(tools::dispatch(&s, "save_retro_note", &args)
+        .get("error")
+        .is_some());
+    assert_eq!(
+        engine::retro_view(&s, "2020-07-06").unwrap()["note"],
+        "午前に調査"
+    );
+}
+
+#[test]
+fn weekly_waiting_counts_actual_due_times_and_only_the_first_accepted_reply() {
+    use dayloop::engine;
+    let h = Home::new();
+    let s = h.store();
+    let db = rusqlite::Connection::open(dayloop::paths::db_path()).unwrap();
+    let push = |id: &str, action: &str, at: &str, next: Option<&str>, reply: Option<&str>| {
+        let snap = json!({"id":id,"status":if next.is_none(){"settled"}else if reply.is_some(){"replied"}else{"waiting"},
+            "created_at":"2020-07-07T09:00:00+09:00","next_check":next,
+            "reply":reply.map(|r|json!({"received_at":r}))});
+        db.execute("INSERT INTO commitment_decisions(id,commitment_id,action,after_data,evidence,decided_at)
+            VALUES (?1,?2,?3,?4,'sample',?5)",rusqlite::params![ulid::Ulid::new().to_string(),id,action,snap.to_string(),at]).unwrap();
+    };
+    let early = Some("2020-07-07T11:00:00+09:00");
+    let later = Some("2020-07-08T11:00:00+09:00");
+    push("a", "register", "2020-07-07T09:00:00+09:00", early, None);
+    push("a", "defer", "2020-07-07T10:00:00+09:00", later, None);
+    push(
+        "a",
+        "additional_info",
+        "2020-07-08T13:00:00+09:00",
+        later,
+        None,
+    );
+    push(
+        "a",
+        "reply",
+        "2020-07-08T14:00:00+09:00",
+        later,
+        Some("2020-07-07T02:30:00Z"),
+    );
+    push(
+        "a",
+        "reply",
+        "2020-07-08T15:00:00+09:00",
+        later,
+        Some("2020-07-08T04:30:00Z"),
+    );
+    push("b", "register", "2020-07-07T09:00:00+09:00", early, None);
+    push("b", "settle", "2020-07-07T12:00:00+09:00", None, None);
+    push("a", "settle", "2020-07-14T12:00:00+09:00", None, None);
+    let report = engine::retro_view(&s, "2020-07-10").unwrap();
+    let waits = &report["totals"]["commitments"];
+    assert_eq!(waits["due_checks"], 2);
+    assert_eq!(waits["outstanding_checks"], 1);
+    assert_eq!(waits["average_reply_min"], 150);
+    assert_eq!(waits["first_replies"], 1);
+    let next = engine::retro_view(&s, "2020-07-15").unwrap();
+    assert_eq!(&next["previous"]["totals"]["commitments"], waits);
+    assert_eq!(next["totals"]["commitments"]["outstanding_checks"], 0);
+}
+
+#[test]
+fn adjusting_remaining_minutes_refreshes_the_plan_without_overwriting_newer_work() {
+    use dayloop::{capacity, tools};
+    let h = Home::new();
+    let s = h.store();
+    let date = "2099-07-07";
+    let t = s
+        .add_task("取込案件", None, None, "mail", Some("abc"), Some(date))
+        .unwrap();
+    let before = s.plan_revision(date).unwrap();
+    assert_eq!(
+        capacity::plan(&s, date).unwrap().unestimated,
+        vec![t.id.clone()]
+    );
+    let edit = json!({"id":t.id,"state":"planned","estimate_min":50});
+    assert_eq!(
+        tools::dispatch(&s, "adjust_estimate", &edit)["estimate_min"],
+        50
+    );
+    assert!(tools::dispatch(&s, "adjust_estimate", &edit)
+        .get("error")
+        .is_some());
+    assert!(s.confirm_plan(date, Some(&before)).is_err());
+    s.transition(&t.id, State::InProgress, None, None).unwrap();
+    assert!(s.adjust_estimate(&t.id, 35, Some(50), "planned").is_err());
+    assert!(s
+        .adjust_estimate(&t.id, 0, Some(50), "in_progress")
+        .is_err());
+    s.adjust_estimate(&t.id, 35, Some(50), "in_progress")
+        .unwrap();
+    assert_eq!(capacity::plan(&s, date).unwrap().estimated_min, 35);
+    s.transition(&t.id, State::Done, None, None).unwrap();
+    assert!(s.adjust_estimate(&t.id, 48, Some(35), "done").is_err());
+}
+
+#[test]
+fn cross_week_replies_follow_receipt_and_checks_follow_decision_time() {
+    use dayloop::engine;
+    let h = Home::new();
+    let s = h.store();
+    let db = rusqlite::Connection::open(dayloop::paths::db_path()).unwrap();
+    let when = |d: &str| {
+        chrono::NaiveDateTime::parse_from_str(d, "%Y-%m-%d %H:%M")
+            .unwrap()
+            .and_local_timezone(chrono::Local)
+            .single()
+            .unwrap()
+            .to_rfc3339()
+    };
+    let created = when("2020-07-12 10:00");
+    let due = when("2020-07-12 11:00");
+    let reply = when("2020-07-12 23:30");
+    let accepted = when("2020-07-13 08:00");
+    for (action, at, snap) in [
+        (
+            "register",
+            &created,
+            json!({"id":"one","status":"waiting","created_at":created,"next_check":due}),
+        ),
+        (
+            "reply",
+            &accepted,
+            json!({"id":"one","status":"replied","created_at":created,
+            "next_check":when("2020-07-17 12:00"),"reply":{"received_at":reply}}),
+        ),
+    ] {
+        db.execute("INSERT INTO commitment_decisions(id,commitment_id,action,after_data,evidence,decided_at)
+            VALUES (?1,'one',?1,?2,'sample',?3)",rusqlite::params![action,snap.to_string(),at]).unwrap();
+    }
+    let report = engine::retro_view(&s, "2020-07-13").unwrap();
+    let sunday = &report["previous"]["totals"]["commitments"];
+    assert_eq!(sunday["outstanding_checks"], 1);
+    assert_eq!(sunday["first_replies"], 1);
+    assert_eq!(sunday["average_reply_min"], 810);
+    assert_eq!(report["totals"]["commitments"]["first_replies"], 0);
+}
+
+#[test]
+fn weekly_repeat_carries_follow_each_lineage_and_stop_at_sunday() {
+    use dayloop::engine;
+    let h = Home::new();
+    let s = h.store();
+    for _ in 0..2 {
+        let thursday = s
+            .add_task(
+                "同じ案件名",
+                None,
+                Some(45),
+                "manual",
+                None,
+                Some("2020-07-09"),
+            )
+            .unwrap();
+        let friday = s
+            .carry_over(&thursday.id, "時間不足", "2020-07-10", None)
+            .unwrap();
+        s.carry_over(&friday.id, "時間不足", "2020-07-13", None)
+            .unwrap();
+    }
+    let friday = engine::retro_view(&s, "2020-07-10").unwrap();
+    let rows = friday["repeat_offenders"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0]["id"], rows[1]["id"]);
+    assert_eq!(rows[0]["carried_count"], 2);
+    assert!(friday["actions"].to_string().contains("2回持ち越し"));
+    let monday = engine::retro_view(&s, "2020-07-13").unwrap();
+    assert_eq!(monday["repeat_offenders"], json!([]));
+    assert_eq!(monday["totals"]["carried"], 0);
+}

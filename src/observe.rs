@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::{anyhow, Result};
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
 use crate::model::State;
@@ -63,7 +64,7 @@ pub fn apply(store: &Store, date: &str, map: &BTreeMap<String, Sight>) -> Result
     Ok(n)
 }
 
-pub fn meeting_ended(source_ref: &str, events: &[crate::model::Event], now_hhmm: &str) -> bool {
+pub fn meeting_ended(source_ref: &str, events: &[crate::model::Event], now: DateTime<Utc>) -> bool {
     let Some(rest) = source_ref
         .strip_prefix("outlook:cal:")
         .or_else(|| source_ref.strip_prefix("graph:cal:"))
@@ -73,16 +74,16 @@ pub fn meeting_ended(source_ref: &str, events: &[crate::model::Event], now_hhmm:
     let Some(id) = rest.strip_suffix(":prep") else {
         return false;
     };
-    let Some((_, now)) = crate::facts::span("00:00", now_hhmm) else {
-        return false;
-    };
     events.iter().any(|event| {
-        if event.entry_id != id {
+        if event.entry_id != id && event.entry_id != format!("dayloop:continuation:{}:{id}", event.date) {
             return false;
         }
-        match crate::facts::span("00:00", &event.end) {
-            Some((_, end)) => end <= now,
-            None => false,
+        match (
+            DateTime::parse_from_rfc3339(&event.start),
+            DateTime::parse_from_rfc3339(&event.end),
+        ) {
+            (Ok(start), Ok(end)) => start <= end && end <= now,
+            _ => false,
         }
     })
 }
@@ -91,7 +92,7 @@ pub fn apply_day(
     store: &Store,
     date: &str,
     map: &BTreeMap<String, Sight>,
-    now_hhmm: &str,
+    now: DateTime<Utc>,
 ) -> Result<usize> {
     let map = with_github(store, date, map);
     let mut n = apply(store, date, &map)?;
@@ -102,7 +103,7 @@ pub fn apply_day(
         let Some(source_ref) = t.source_ref.as_deref() else {
             continue;
         };
-        if !meeting_ended(source_ref, &events, now_hhmm) {
+        if !meeting_ended(source_ref, &events, now) {
             continue;
         }
         let marker = format!("observe:{source_ref}");
@@ -115,6 +116,7 @@ pub fn apply_day(
 
 fn with_github(store: &Store, date: &str, map: &BTreeMap<String, Sight>) -> BTreeMap<String, Sight> {
     let mut map = map.clone();
+    let sources = crate::privacy::current().sources;
     let Ok(tasks) = store.open_tasks_for_day(date) else {
         return map;
     };
@@ -125,11 +127,14 @@ fn with_github(store: &Store, date: &str, map: &BTreeMap<String, Sight>) -> BTre
         if map.contains_key(&key) {
             continue;
         }
-        let github = crate::github::credential(store).and_then(|token| crate::github::fetch_sight_with(&key, &token));
-        if let Some(sight) = github
-            .or_else(|| crate::jira::fetch_sight(&key))
-            .or_else(|| crate::devops::fetch_sight(&key))
-        {
+        let sight = match key.split(':').next() {
+            Some("github") if sources.contains("github") => crate::github::credential(store)
+                .and_then(|token| crate::github::fetch_sight_with(&key, &token)),
+            Some("jira") if sources.contains("jira") => crate::jira::fetch_sight(&key),
+            Some("devops") if sources.contains("devops") => crate::devops::fetch_sight(&key),
+            _ => None,
+        };
+        if let Some(sight) = sight {
             map.insert(key, sight);
         }
     }

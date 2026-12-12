@@ -24,7 +24,7 @@ use dayloop::util::{self, next_workday, parse_date, resolve_date, short};
 #[command(
     name = "dayloop",
     version,
-    about = "1日のタスクを 計画 → 確認 → 確定 → 振り返り で回す。忘れゼロは台帳で保証する。",
+    about = "今日の仕事と相手待ちを管理します。引数なしでブラウザ画面を開きます。",
     after_help = "終了コード: 0 完了 / 1 エラー / 2 本人の回答待ち"
 )]
 struct Cli {
@@ -37,6 +37,93 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// 学習した判断、利用履歴、正誤の確認
+    Rules {
+        #[command(subcommand)]
+        action: Option<RuleAction>,
+    },
+    /// 催促文の下書きだけを表示。相手には送信しません
+    Followup { id: String },
+    /// 本人が確認した返答を記録。関連する仕事は完了にしません
+    Reply {
+        id: String,
+        evidence: String,
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// 一時フォルダのサンプルだけで画面を試す。外部連携なし
+    Demo {
+        #[arg(long)]
+        no_open: bool,
+    },
+    /// 仕事の残り時間を分単位で更新
+    Estimate { id: String, minutes: i64 },
+    /// 残り時間と空き枠ごとの作業案を表示。予定は変更しません
+    Replan {
+        #[arg(long)]
+        date: Option<String>,
+    },
+    /// 日本語の文から仕事・相手待ちを下書きし、確認後に登録
+    Quick {
+        text: String,
+        #[arg(long, conflicts_with = "preview")]
+        confirm: bool,
+        #[arg(long)]
+        preview: bool,
+    },
+    /// 相手待ちを登録（例　wait 見積 --who A社 --check 明日15時）
+    Wait {
+        request: String,
+        #[arg(long)]
+        who: String,
+        #[arg(long)]
+        check: String,
+        #[arg(long)]
+        reply_due: Option<String>,
+        /// 返答まで着手できない仕事のID
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        evidence: Option<String>,
+        #[arg(long)]
+        op_id: Option<String>,
+    },
+    /// このPCのブラウザで今日の仕事を開く
+    Dashboard {
+        /// 自動でブラウザを開かず、一時URLを表示する
+        #[arg(long)]
+        no_open: bool,
+    },
+    /// 外部連携とAIの許可を表示・置換。--confirm なしでは保存しない
+    Privacy {
+        /// 全ての外部連携と AI を解除
+        #[arg(long, conflicts_with_all=["allow", "ai", "body"])]
+        local: bool,
+        /// 許可する連携先の完全な一覧（カンマ区切り）
+        #[arg(long, value_delimiter = ',')]
+        allow: Vec<String>,
+        /// 自分で確認した AI 送信先の完全な HTTPS URL
+        #[arg(long)]
+        ai: Option<String>,
+        /// 本文の送信も許可（capture にはさらに毎回 --send が必要）
+        #[arg(long, requires = "ai")]
+        body: bool,
+        #[arg(long)]
+        confirm: bool,
+        #[arg(long)]
+        history: bool,
+    },
+    /// 確認時刻を過ぎた約束を通知。--snooze 分だけ通知を休止（0 で解除）
+    Remind {
+        /// 確認時刻の通知だけを毎分実行。終了は Ctrl+C
+        #[arg(long)]
+        watch: bool,
+        #[arg(long, conflicts_with = "watch")]
+        snooze: Option<u32>,
+        /// 1件だけ再通知する約束のID。省略時は全体を一時停止
+        #[arg(long, requires = "snooze")]
+        id: Option<String>,
+    },
     /// 約束台帳。JSONをCLI/MCP共通処理へ渡す（本文の外部送信なし）
     Commitment {
         #[arg(value_parser = ["register", "list", "ingest", "apply", "check", "history", "sync"])]
@@ -63,7 +150,7 @@ enum Cmd {
     /// タスクを追加（既定は今日の予定）
     Add {
         title: String,
-        /// 期限 YYYY-MM-DD
+        /// 期限 YYYY-MM-DD、明日、水曜など
         #[arg(long)]
         due: Option<String>,
         /// 見積（分）
@@ -284,6 +371,31 @@ enum ConfigCmd {
 }
 
 #[derive(Subcommand)]
+enum RuleAction {
+    /// 有効なルールと履歴をJSONで表示
+    List,
+    /// 表示した版を指定し、次回からの判断だけを修正（ask で毎回確認）
+    Edit {
+        edge_id: String,
+        choice: String,
+        #[arg(long)]
+        support: i64,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// 適用履歴の正誤を評価
+    Review {
+        activity_id: String,
+        #[arg(value_parser=["correct","incorrect"])]
+        verdict: String,
+        #[arg(long)]
+        confirm: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum CandCmd {
     /// 採用/却下待ちの候補を表示
     List,
@@ -316,8 +428,75 @@ fn finish(outcome: Outcome) -> i32 {
     }
 }
 
+fn parse_command(mut args: Vec<std::ffi::OsString>) -> Cli {
+    // A portable exe can be opened directly from Explorer.
+    if args.len() == 1 {
+        args.push("dashboard".into());
+    }
+    Cli::parse_from(args)
+}
+
 fn run() -> Result<i32> {
-    let cli = Cli::parse();
+    let cli = parse_command(std::env::args_os().collect());
+    if let Cmd::Demo { no_open } = cli.cmd {
+        dayloop::demo::run(no_open)?;
+        return Ok(0);
+    }
+    if let Cmd::Privacy {
+        local,
+        allow,
+        ai,
+        body,
+        confirm,
+        history,
+    } = cli.cmd
+    {
+        use dayloop::privacy;
+        let current = privacy::current();
+        println!("現在  {}", current.summary());
+        println!("連携先の選択肢  {}", privacy::SOURCES.join(", "));
+        println!(
+            "AI 設定先  {}",
+            privacy::configured_endpoint().as_deref().unwrap_or("無効")
+        );
+        if history {
+            for row in privacy::history()? {
+                println!("{row}");
+            }
+        }
+        if local || !allow.is_empty() || ai.is_some() {
+            let p = privacy::Permissions {
+                sources: allow.into_iter().collect(),
+                ai_endpoint: ai,
+                body,
+            };
+            p.validate()?;
+            println!("変更後  {}\n{}", p.summary(), privacy::DISCLOSURE);
+            if confirm {
+                p.save()?;
+                println!("許可を保存しました");
+            } else {
+                println!("未保存です。指定した一覧で置き換えるには --confirm を追加してください");
+            }
+        } else {
+            println!("{}", privacy::DISCLOSURE);
+        }
+        return Ok(0);
+    }
+    if let Cmd::Intake(ref sub) = cli.cmd {
+        let source = match sub {
+            IntakeCmd::Github => Some("github"),
+            IntakeCmd::Devops => Some("devops"),
+            IntakeCmd::Outlook { .. } => Some("outlook"),
+            IntakeCmd::Jira => Some("jira"),
+            IntakeCmd::Chat => Some("teams"),
+            _ => None,
+        };
+        if let Some(s) = source.filter(|s| !dayloop::privacy::allows(s)) {
+            println!("{s} の取込は未許可です。dayloop privacy で連携先を確認してください");
+            return Ok(0);
+        }
+    }
     if let Cmd::Doctor = cli.cmd {
         doctor::run();
         return Ok(0);
@@ -352,6 +531,197 @@ fn run() -> Result<i32> {
     let ui = Ui::new(cli.yes);
 
     let code = match cli.cmd {
+        Cmd::Rules { action } => {
+            use dayloop::learning;
+            let view = match action {
+                Some(RuleAction::Edit {
+                    edge_id,
+                    choice,
+                    support,
+                    reason,
+                    confirm,
+                }) => learning::edit(
+                    &store,
+                    &serde_json::json!({"edge_id":edge_id,"choice":choice,"support":support,"reason":reason,"confirmed":confirm}),
+                )?,
+                Some(RuleAction::Review {
+                    activity_id,
+                    verdict,
+                    confirm,
+                }) => learning::review(
+                    &store,
+                    &serde_json::json!({"activity_id":activity_id,"correct":verdict=="correct","confirmed":confirm}),
+                )?,
+                _ => learning::view(&store, &util::today())?,
+            };
+            println!("{}", serde_json::to_string_pretty(&view)?);
+            0
+        }
+        Cmd::Followup { id } => {
+            let v = dayloop::followup::draft(&store, &id)?;
+            println!(
+                "下書き（未送信）\n{}",
+                v["draft"].as_str().unwrap_or_default()
+            );
+            0
+        }
+        Cmd::Reply {
+            id,
+            evidence,
+            confirm,
+        } => {
+            let c = dayloop::followup::lookup(&store, &id)?;
+            println!(
+                "{} / {}\n返答　{}",
+                c["counterparty"], c["request"], evidence
+            );
+            if !confirm
+                && ui.choose("この返答を記録しますか", &["記録しない", "記録する"]) != Some(1)
+            {
+                return Ok(2);
+            }
+            dayloop::followup::record_reply(
+                &store,
+                &serde_json::json!({
+                    "op_id":ulid::Ulid::new().to_string(),"commitment_id":c["id"],"expected_revision":c["revision"],
+                    "confirmed":true,"evidence":evidence,"occurred_at":chrono::Utc::now().to_rfc3339()
+                }),
+            )?;
+            println!("返答を記録しました。関連する仕事は完了していません。check で次の対応を確認してください");
+            0
+        }
+        Cmd::Estimate { id, minutes } => {
+            let t = store.get_task(&id)?;
+            let result = dayloop::tools::dispatch(
+                &store,
+                "adjust_estimate",
+                &serde_json::json!({
+                    "id":t.id,"estimate_min":minutes,"previous_min":t.estimate_min,"state":t.state
+                }),
+            );
+            if let Some(err) = result["error"].as_str() {
+                anyhow::bail!("{err}");
+            }
+            println!("{}　残り {minutes}分", t.title);
+            0
+        }
+        Cmd::Replan { date } => {
+            let d = resolve_date(date.as_deref())?;
+            dayloop::capacity::plan(&store, &d)?.describe(&store, true)?;
+            0
+        }
+        Cmd::Quick {
+            text,
+            confirm,
+            preview,
+        } => {
+            let draft = dayloop::quick::parse(&text, chrono::Local::now())?;
+            let waiting = draft["kind"] == "wait";
+            if waiting {
+                println!(
+                    "相手待ち　{} / {} / 次回確認 {}",
+                    draft["counterparty"].as_str().unwrap(),
+                    draft["request"].as_str().unwrap(),
+                    util::local_datetime(draft["next_check"].as_str().unwrap())
+                );
+                if let Some(due) = draft["reply_due"].as_str() {
+                    println!("返答期限　{}", util::local_datetime(due));
+                }
+            } else {
+                println!(
+                    "今日の仕事　{} / 期限 {} / 見積 {}",
+                    draft["title"].as_str().unwrap(),
+                    draft["due"].as_str().unwrap_or("なし"),
+                    draft["estimate_min"]
+                        .as_i64()
+                        .map_or("なし".into(), |n| format!("{n}分"))
+                );
+            }
+            if preview {
+                return Ok(0);
+            }
+            if !confirm
+                && ui.choose("この内容で登録しますか", &["登録しない", "登録する"]) != Some(1)
+            {
+                println!("保存していません");
+                return Ok(2);
+            }
+            let mut args = draft;
+            args.as_object_mut().unwrap().remove("kind");
+            if waiting {
+                args["source"] = serde_json::json!("manual");
+                args["op_id"] = serde_json::json!(ulid::Ulid::new().to_string());
+                register_wait(&store, &args)?;
+            } else {
+                let result = dayloop::tools::dispatch(&store, "add_task", &args);
+                if let Some(err) = result["error"].as_str() {
+                    anyhow::bail!("{err}");
+                }
+                println!("登録 {}", result["id"].as_str().unwrap_or_default());
+            }
+            0
+        }
+        Cmd::Wait {
+            request,
+            who,
+            check,
+            reply_due,
+            task,
+            evidence,
+            op_id,
+        } => {
+            let now = chrono::Local::now();
+            let at = dayloop::quick::datetime(&check, now)?;
+            let due = reply_due
+                .map(|s| dayloop::quick::datetime(&s, now))
+                .transpose()?;
+            let mut ids = Vec::new();
+            if let Some(id) = task {
+                let task = store.get_task(&id)?;
+                if task.state.is_terminal() {
+                    anyhow::bail!("終了した仕事は関連付けられません");
+                }
+                ids.push(task.id);
+            }
+            let evidence =
+                evidence.unwrap_or_else(|| format!("本人の手入力　{who} に {request} を依頼"));
+            register_wait(
+                &store,
+                &serde_json::json!({
+                    "counterparty":who,"request":request,"next_check":at,"reply_due":due,"source":"manual",
+                    "evidence":evidence,"op_id":op_id.unwrap_or_else(||ulid::Ulid::new().to_string()),
+                    "related_task_ids":ids,"blocked_task_ids":ids
+                }),
+            )?;
+            0
+        }
+        Cmd::Dashboard { no_open } => {
+            dayloop::dashboard::run(&store, no_open)?;
+            0
+        }
+        Cmd::Remind { snooze, id, watch } => {
+            if watch {
+                println!("Dayloop　約束の確認時刻を毎分チェックしています。終了するには Ctrl+C を押してください。");
+                loop {
+                    let method = config::load().notify.method;
+                    match dayloop::reminders::tick(&store, &method, chrono::Utc::now()) {
+                        Ok(n) if n > 0 => println!("{}　通知 {n}件", util::now()),
+                        Ok(_) => {}
+                        Err(e) => eprintln!("通知できませんでした。次回再試行します。{e}"),
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                }
+            }
+            let now = chrono::Utc::now();
+            if let Some(minutes) = snooze {
+                let until = dayloop::reminders::snooze(&store, id.as_deref(), minutes, now)?;
+                println!("通知再開 {}", util::local_datetime(&until));
+            } else {
+                let n = dayloop::reminders::tick(&store, &config::load().notify.method, now)?;
+                println!("通知 {n} 件");
+            }
+            0
+        }
         Cmd::Commitment { action, json, file } => {
             let text = match (json, file) {
                 (Some(text), _) => text,
@@ -377,10 +747,40 @@ fn run() -> Result<i32> {
             match order::prepare_next(&store, &date)? {
                 Some(t) => {
                     println!("{}  {}", t.id, t.title);
+                    let plan = dayloop::capacity::plan(&store, &date)?;
+                    if let Some(slot) = plan.slots.first() {
+                        println!("  作業の目安 {}〜{}", slot.start, slot.end);
+                    } else if plan.overflow.contains(&t.id) {
+                        println!("  残りの空き時間に収まりません。replan で調整できます");
+                    }
                     0
                 }
                 None => {
-                    println!("{date} に未完了はありません");
+                    let links = dayloop::commitment::blockers(&store)?;
+                    let mut open = store.open_tasks_for_day(&date)?;
+                    open.extend(
+                        store
+                            .backlog()?
+                            .into_iter()
+                            .filter(|t| links.contains_key(&t.id)),
+                    );
+                    if open.is_empty() {
+                        println!("{date} に未完了はありません");
+                    } else {
+                        println!(
+                            "現在、着手できる仕事はありません。相手待ち {} 件",
+                            open.len()
+                        );
+                        for task in open {
+                            if let Some(waiting) = links.get(&task.id) {
+                                println!(
+                                    "  {} — {}",
+                                    task.title,
+                                    dayloop::commitment::wait_summary(waiting)
+                                );
+                            }
+                        }
+                    }
                     0
                 }
             }
@@ -397,9 +797,7 @@ fn run() -> Result<i32> {
             date,
             backlog,
         } => {
-            if let Some(d) = &due {
-                parse_date(d)?;
-            }
+            let due = due.map(|d| dayloop::quick::date(&d,chrono::Local::now().date_naive())).transpose()?;
             let plan = if backlog {
                 None
             } else {
@@ -749,9 +1147,9 @@ fn run() -> Result<i32> {
                 }
                 0
             }
-            IntakeCmd::Chat => match dayloop::chat::fetch_recent() {
-                Ok(items) => {
-                    let n = dayloop::intake::chat_live::ingest(&store, &items)?;
+            IntakeCmd::Chat => match dayloop::chat::fetch_batch() {
+                Ok(batch) => {
+                    let n = dayloop::intake::chat_live::ingest_with_replies(&store, &batch)?;
                     println!("Teams 候補: {n} 件");
                     0
                 }
@@ -762,7 +1160,9 @@ fn run() -> Result<i32> {
             },
         },
         Cmd::JevEval { live } => run_jev_eval(live)?,
-        Cmd::Doctor
+        Cmd::Privacy { .. }
+        | Cmd::Demo { .. }
+        | Cmd::Doctor
         | Cmd::Where
         | Cmd::Mcp
         | Cmd::Serve { .. }
@@ -772,13 +1172,25 @@ fn run() -> Result<i32> {
     Ok(code)
 }
 
+fn register_wait(store: &Store, args: &serde_json::Value) -> Result<()> {
+    let v = dayloop::commitment::dispatch(store, "commitment_register", args)?;
+    let c = &v["commitment"];
+    println!(
+        "相手待ちを登録 {} / {} / {} / 次回確認 {}",
+        c["id"].as_str().unwrap_or_default(),
+        c["counterparty"].as_str().unwrap_or_default(),
+        c["request"].as_str().unwrap_or_default(),
+        util::local_datetime(c["next_check"].as_str().unwrap_or_default())
+    );
+    Ok(())
+}
+
 fn run_jev_eval(live: bool) -> Result<i32> {
-    let text = std::fs::read_to_string("fixtures/jev-band-20.json")?;
-    let mut rows = jev_eval::load_sheet(&text)?;
+    let mut rows = jev_eval::load_sheet(include_str!("../fixtures/jev-band-20.json"))?;
     if live {
         let cfg = config::load();
         if !jev::ready(&cfg.jev.mode, &cfg.jev.route) {
-            eprintln!("Jev のキーがありません。Codex と同じ TYPESAFE_API_KEY を置くか、DAYLOOP_JEV_API_KEY を置いてください");
+            eprintln!("Jev の送信許可、送信先と API キーを確認してください（dayloop privacy）");
             return Ok(2);
         }
         let mut decider = jev::HttpDecider {
@@ -834,5 +1246,22 @@ fn main() {
             eprintln!("エラー: {e}");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+
+    #[test]
+    fn portable_launch_defaults_to_dashboard_and_preserves_explicit_commands() {
+        let default = parse_command(vec!["dayloop.exe".into()]);
+        assert!(matches!(default.cmd, Cmd::Dashboard { no_open: false }));
+        let explicit = parse_command(vec![
+            "dayloop.exe".into(),
+            "demo".into(),
+            "--no-open".into(),
+        ]);
+        assert!(matches!(explicit.cmd, Cmd::Demo { no_open: true }));
     }
 }

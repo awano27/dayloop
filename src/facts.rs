@@ -57,7 +57,7 @@ fn parse_time(s: &str) -> Option<NaiveTime> {
         return Some(t);
     }
     if s.len() >= 16 {
-        return NaiveTime::parse_from_str(&s[11..16], "%H:%M").ok();
+        return NaiveTime::parse_from_str(s.get(11..16)?, "%H:%M").ok();
     }
     None
 }

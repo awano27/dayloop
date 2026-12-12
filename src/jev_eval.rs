@@ -32,7 +32,6 @@ pub fn band(confidence: f64) -> Band {
 
 pub fn commit_floor(rows: &[Row]) -> Option<f64> {
     for (target, floor) in [
-        (Band::From50To70, 0.5),
         (Band::From70To85, 0.7),
         (Band::AtLeast85, 0.85),
     ] {
@@ -123,6 +122,12 @@ mod tests {
             rows.push(row(0.6, false));
         }
         assert_eq!(commit_floor(&rows), Some(0.85));
+    }
+
+    #[test]
+    fn agreement_does_not_lower_automatic_floor_below_seventy_percent() {
+        let rows = (0..6).map(|_|row(0.65,true)).collect::<Vec<_>>();
+        assert_eq!(commit_floor(&rows),None);
     }
 
     #[test]

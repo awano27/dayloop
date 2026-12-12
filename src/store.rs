@@ -13,6 +13,11 @@ pub const MAX_CARRY: i64 = 3;
 pub const CANDIDATE_STALE_DAYS: i64 = 7;
 
 const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS reminder_delivery(
+  commitment_id TEXT NOT NULL, next_check TEXT NOT NULL,
+  delivered_at TEXT, snooze_until TEXT,
+  PRIMARY KEY(commitment_id, next_check)
+);
 CREATE TABLE IF NOT EXISTS tasks (
   id TEXT PRIMARY KEY,
   title TEXT NOT NULL,
@@ -192,7 +197,6 @@ impl Store {
         conn.execute_batch("PRAGMA journal_mode=WAL;")?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
-        crate::commitment::migrate(&conn)?;
         let store = Store { conn };
         crate::graph::seed_work_steps(&store)?;
         Ok(store)
@@ -211,6 +215,25 @@ impl Store {
             }
             Err(error) => {
                 tx.rollback()?;
+                Err(error)
+            }
+        }
+    }
+
+    /// Acquire the writer lock before reading, or join an existing transaction
+    /// with a savepoint so a failed operation does not leave partial writes.
+    pub(crate) fn write_atomic<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        if self.conn.is_autocommit() {
+            return self.transaction(rusqlite::TransactionBehavior::Immediate, f);
+        }
+        self.conn.execute_batch("SAVEPOINT store_write")?;
+        match f() {
+            Ok(value) => {
+                self.conn.execute_batch("RELEASE store_write")?;
+                Ok(value)
+            }
+            Err(error) => {
+                self.conn.execute_batch("ROLLBACK TO store_write; RELEASE store_write")?;
                 Err(error)
             }
         }
@@ -440,12 +463,15 @@ impl Store {
 
     /// Invariant 3: open tasks that have hit the carry limit.
     pub fn blocked_carry_tasks(&self) -> Result<Vec<Task>> {
-        self.query_tasks(
+        let waiting = crate::commitment::blocked_task_ids(self)?;
+        let mut tasks = self.query_tasks(
             &format!(
                 "SELECT {TASK_COLS} FROM tasks WHERE state IN ('planned','in_progress','backlog') AND carried_count >= ?1 ORDER BY carried_count DESC, created_at"
             ),
             &[&MAX_CARRY],
-        )
+        )?;
+        tasks.retain(|t| !waiting.contains(&t.id));
+        Ok(tasks)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -461,6 +487,9 @@ impl Store {
         let title = title.trim();
         if title.is_empty() {
             bail!("タイトルが空です");
+        }
+        if estimate_min.is_some_and(|m| m <= 0) {
+            bail!("見積は1分以上で指定してください");
         }
         let id = new_id();
         let state = if plan_date.is_some() {
@@ -482,6 +511,34 @@ impl Store {
         self.get_task(&id)
     }
 
+    /// Replanning uses the latest remaining estimate, including partial work.
+    /// Require the value and state that the person actually saw.
+    pub fn adjust_estimate(
+        &self,
+        id: &str,
+        estimate: i64,
+        expected: Option<i64>,
+        state: &str,
+    ) -> Result<Task> {
+        if estimate <= 0 {
+            bail!("見積は1分以上で指定してください");
+        }
+        self.write_atomic(|| {
+            let t = self.get_task(id)?;
+            if t.state.is_terminal() || t.state.as_str() != state || t.estimate_min != expected {
+                bail!("仕事の状態か見積が変わりました。再表示してください");
+            }
+            if let Some(d) = t.plan_date.as_deref() {
+                ensure_date_open(&self.conn, d)?;
+            }
+            self.conn.execute(
+                "UPDATE tasks SET estimate_min=?2 WHERE id=?1",
+                params![t.id, estimate],
+            )?;
+            self.get_task(&t.id)
+        })
+    }
+
     /// Apply a Markdown edit atomically after validating every referenced row.
     pub fn apply_markdown_import(&self, date: &str, completed_ids: &[String], additions: &[String]) -> Result<(usize, usize)> {
         if additions.iter().any(|title| title.trim().is_empty()) {
@@ -493,12 +550,14 @@ impl Store {
         ensure_date_open(&tx, date)?;
 
         let mut completed = Vec::new();
+        let blocked = crate::commitment::blocked_task_ids(self)?;
         for id in completed_ids {
             let task = self.get_task(id)?;
             if task.plan_date.as_deref() != Some(date) {
                 bail!("Markdown のタスク {} は {date} のタスクではありません", task.id);
             }
             if !task.state.is_open() { continue; }
+            if blocked.contains(&task.id) { bail!("「{}」は相手待ちです。先に約束を確認してください", task.title); }
             if !completed.iter().any(|existing: &Task| existing.id == task.id) {
                 completed.push(task);
             }
@@ -545,6 +604,9 @@ impl Store {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("INSERT OR IGNORE INTO days(date) VALUES(?1)", params![date])?;
         ensure_date_open(&tx, date)?;
+        if crate::commitment::blocked_task_ids(self)?.contains(&t.id) {
+            bail!("相手待ちのため予定に入れられません。先に約束を確認してください");
+        }
         let changed = tx.execute(
             "UPDATE tasks SET plan_date=?2, state=?3 WHERE id=?1 AND state=?4 AND plan_date IS ?5",
             params![t.id, date, state.as_str(), t.state.as_str(), t.plan_date],
@@ -584,37 +646,74 @@ impl Store {
         evidence: Option<&str>,
         learn: bool,
     ) -> Result<Task> {
-        let t = self.get_task(id)?;
-        if t.state.is_terminal() {
-            bail!("「{}」は既に {} です", t.title, t.state.label_ja());
-        }
-        if to == State::Carried {
-            bail!("持ち越しは carry を使ってください");
-        }
-        if to.needs_reason() && reason.map(|r| r.trim().is_empty()).unwrap_or(true) {
-            bail!("{} には理由が必須です", to.label_ja());
-        }
-        let stored_reason = match reason {
-            Some(r) if !r.trim().is_empty() => Some(crate::reason::reason_for_ledger(
-                &crate::reason::canonical_code(r)?,
-            )),
-            _ => None,
-        };
-        if to == State::InProgress && t.plan_date.is_none() {
-            bail!("未計画のタスクは先に予定へ入れてください（plan か start --date）");
-        }
-        let closed = if to.is_terminal() { Some(now()) } else { None };
-        self.conn.execute(
-            "UPDATE tasks SET state=?2, state_reason=?3, evidence=COALESCE(?4, evidence), closed_at=?5 WHERE id=?1",
-            params![t.id, to.as_str(), stored_reason, evidence, closed],
-        )?;
-        if learn {
-            if let Some(choice) = choice_of(to) {
-                let code = reason.and_then(|r| crate::reason::canonical_code(r).ok());
-                crate::graph::record(self, &crate::graph::Situation::from_task(&t, "close"), choice, code.as_deref())?;
+        self.write_atomic(|| {
+            let t = self.get_task(id)?;
+            if t.state.is_terminal() {
+                bail!("「{}」は既に {} です", t.title, t.state.label_ja());
             }
-        }
-        self.get_task(&t.id)
+            if to == State::Carried {
+                bail!("持ち越しは carry を使ってください");
+            }
+            if to == State::Waiting {
+                bail!("相手待ちの継続は continue_waiting を使ってください");
+            }
+            if matches!(to, State::Done | State::InProgress)
+                && crate::commitment::blocked_task_ids(self)?.contains(&t.id)
+            {
+                bail!("「{}」は相手待ちです。先に返答または決着を記録してください", t.title);
+            }
+            if to.needs_reason() && reason.map(|r| r.trim().is_empty()).unwrap_or(true) {
+                bail!("{} には理由が必須です", to.label_ja());
+            }
+            let stored_reason = match reason {
+                Some(r) if !r.trim().is_empty() => Some(crate::reason::reason_for_ledger(
+                    &crate::reason::canonical_code(r)?,
+                )),
+                _ => None,
+            };
+            if to == State::InProgress && t.plan_date.is_none() {
+                bail!("未計画のタスクは先に予定へ入れてください（plan か start --date）");
+            }
+            let closed = if to.is_terminal() { Some(now()) } else { None };
+            self.conn.execute(
+                "UPDATE tasks SET state=?2, state_reason=?3, evidence=COALESCE(?4, evidence), closed_at=?5 WHERE id=?1",
+                params![t.id, to.as_str(), stored_reason, evidence, closed],
+            )?;
+            if learn {
+                if let Some(choice) = choice_of(to) {
+                    let code = reason.and_then(|r| crate::reason::canonical_code(r).ok());
+                    crate::graph::record(self, &crate::graph::Situation::from_task(&t, "close"), choice, code.as_deref())?;
+                }
+            }
+            self.get_task(&t.id)
+        })
+    }
+
+    /// Preserve a closed day's decision, but keep a single linked unscheduled
+    /// successor. A reply releases it without touching that day's history.
+    pub fn continue_waiting(&self, id: &str, expected: &[serde_json::Value]) -> Result<Task> {
+        self.write_atomic(|| {
+            let t = self.get_task(id)?;
+            if !t.state.is_open() { bail!("未確定のタスクだけ相手待ちを継続できます"); }
+            let links = crate::commitment::blockers(self)?.remove(&t.id).unwrap_or_default();
+            if links.is_empty() || links != expected {
+                bail!("相手待ちの内容が変わりました。再表示してください");
+            }
+            let date = t.plan_date.as_deref().ok_or_else(|| anyhow::anyhow!("予定日がありません"))?;
+            ensure_date_open(&self.conn, date)?;
+            let child = new_id();
+            let reason = crate::commitment::wait_summary(&links);
+            self.conn.execute(
+                "UPDATE tasks SET state='waiting', state_reason=?2, closed_at=?3 WHERE id=?1",
+                params![t.id, reason, now()],
+            )?;
+            self.conn.execute(
+                "INSERT INTO tasks(id,title,source,source_ref,due,estimate_min,state,carried_count,created_at,carried_from)
+                 VALUES(?1,?2,?3,?4,?5,?6,'backlog',?7,?8,?9)",
+                params![child, t.title, t.source, t.source_ref, t.due, t.estimate_min, t.carried_count, now(), t.id],
+            )?;
+            self.get_task(&child)
+        })
     }
 
     /// Carry to `to_date`. Returns the new task. Errors with CarryBlocked at the limit
@@ -647,57 +746,57 @@ impl Store {
         reschedule_due: Option<&str>,
         learn: bool,
     ) -> Result<Task> {
-        let t = self.get_task(id)?;
-        if !t.state.is_open() && t.state != State::Backlog {
-            bail!("「{}」は既に {} です", t.title, t.state.label_ja());
-        }
-        let code = crate::reason::canonical_code(reason)?;
-        let ledger = crate::reason::reason_for_ledger(&code);
-        let mut count = t.carried_count;
-        let mut due = t.due.clone();
-        if let Some(d) = reschedule_due {
-            due = Some(d.to_string());
-            count = 0;
-        }
-        if count >= MAX_CARRY {
-            return Err(CarryBlocked { task: t }.into());
-        }
-        let new_id = new_id();
-        let tx = self.conn.unchecked_transaction()?;
-        tx.execute("INSERT OR IGNORE INTO days(date) VALUES(?1)", params![to_date])?;
-        ensure_date_open(&tx, to_date)?;
-        let changed = tx.execute(
-            "UPDATE tasks SET state='carried', state_reason=?2, closed_at=?3
-             WHERE id=?1 AND state=?4 AND carried_count=?5",
-            params![t.id, ledger, now(), t.state.as_str(), t.carried_count],
-        )?;
-        if changed != 1 { bail!("タスクが同時に変更されました。再読み込みしてください"); }
-        tx.execute(
-            "INSERT INTO tasks(id,title,source,source_ref,due,estimate_min,plan_date,state,carried_count,created_at,carried_from)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,'planned',?8,?9,?10)",
-            params![
-                new_id,
-                t.title,
-                t.source,
-                t.source_ref,
-                due,
-                t.estimate_min,
-                to_date,
-                count + 1,
-                now(),
-                t.id
-            ],
-        )?;
-        tx.commit()?;
-        if learn {
-            crate::graph::record(
-                self,
-                &crate::graph::Situation::from_task(&t, "close"),
-                "carry",
-                Some(&code),
+        self.write_atomic(|| {
+            let t = self.get_task(id)?;
+            if !t.state.is_open() && t.state != State::Backlog {
+                bail!("「{}」は既に {} です", t.title, t.state.label_ja());
+            }
+            let code = crate::reason::canonical_code(reason)?;
+            let ledger = crate::reason::reason_for_ledger(&code);
+            let mut count = t.carried_count;
+            let mut due = t.due.clone();
+            if let Some(d) = reschedule_due {
+                due = Some(d.to_string());
+                count = 0;
+            }
+            if count >= MAX_CARRY {
+                return Err(CarryBlocked { task: t }.into());
+            }
+            let new_id = new_id();
+            self.conn.execute("INSERT OR IGNORE INTO days(date) VALUES(?1)", params![to_date])?;
+            ensure_date_open(&self.conn, to_date)?;
+            let changed = self.conn.execute(
+                "UPDATE tasks SET state='carried', state_reason=?2, closed_at=?3
+                 WHERE id=?1 AND state=?4 AND carried_count=?5",
+                params![t.id, ledger, now(), t.state.as_str(), t.carried_count],
             )?;
-        }
-        self.get_task(&new_id)
+            if changed != 1 { bail!("タスクが同時に変更されました。再読み込みしてください"); }
+            self.conn.execute(
+                "INSERT INTO tasks(id,title,source,source_ref,due,estimate_min,plan_date,state,carried_count,created_at,carried_from)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,'planned',?8,?9,?10)",
+                params![
+                    new_id,
+                    t.title,
+                    t.source,
+                    t.source_ref,
+                    due,
+                    t.estimate_min,
+                    to_date,
+                    count + 1,
+                    now(),
+                    t.id
+                ],
+            )?;
+            if learn {
+                crate::graph::record(
+                    self,
+                    &crate::graph::Situation::from_task(&t, "close"),
+                    "carry",
+                    Some(&code),
+                )?;
+            }
+            self.get_task(&new_id)
+        })
     }
 
     pub(crate) fn mark_decided(&self, id: &str, edge_id: &str) -> Result<()> {
@@ -876,42 +975,43 @@ impl Store {
     }
 
     fn accept_in(&self, id: &str, plan_date: Option<&str>, learn: bool) -> Result<Task> {
-        let c = self.get_candidate(id)?;
-        if c.status != "open" {
-            bail!("候補「{}」は既に {} です", c.title, c.status);
-        }
-        let task_id = new_id();
-        let tx = self.conn.unchecked_transaction()?;
-        if let Some(date) = plan_date {
-            tx.execute("INSERT OR IGNORE INTO days(date) VALUES(?1)", params![date])?;
-            ensure_date_open(&tx, date)?;
-        }
-        let changed = tx.execute(
-            "UPDATE candidates SET status='accepted', task_id=?2 WHERE id=?1 AND status='open'",
-            params![c.id, task_id],
-        )?;
-        if changed != 1 { bail!("候補が同時に変更されました。再読み込みしてください"); }
-        let state = if plan_date.is_some() { State::Planned } else { State::Backlog };
-        tx.execute(
-            "INSERT INTO tasks(id,title,source,source_ref,plan_date,state,created_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![task_id, c.title, c.source, c.source_ref, plan_date, state.as_str(), now()],
-        )?;
-        tx.commit()?;
-        let t = self.get_task(&task_id)?;
-        if learn {
-            let choice = if plan_date.is_some() { "today" } else { "backlog" };
-            let anchor = plan_date
-                .map(|s| s.to_string())
-                .unwrap_or_else(crate::util::today);
-            crate::graph::record(
-                self,
-                &crate::graph::Situation::intake(&c.title, &c.source, &anchor),
-                choice,
-                None,
+        self.write_atomic(|| {
+            let c = self.get_candidate(id)?;
+            if c.status != "open" {
+                bail!("候補「{}」は既に {} です", c.title, c.status);
+            }
+            let task_id = new_id();
+            let tx = &self.conn;
+            if let Some(date) = plan_date {
+                tx.execute("INSERT OR IGNORE INTO days(date) VALUES(?1)", params![date])?;
+                ensure_date_open(tx, date)?;
+            }
+            let changed = tx.execute(
+                "UPDATE candidates SET status='accepted', task_id=?2 WHERE id=?1 AND status='open'",
+                params![c.id, task_id],
             )?;
-        }
-        Ok(t)
+            if changed != 1 { bail!("候補が同時に変更されました。再読み込みしてください"); }
+            let state = if plan_date.is_some() { State::Planned } else { State::Backlog };
+            tx.execute(
+                "INSERT INTO tasks(id,title,source,source_ref,plan_date,state,created_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![task_id, c.title, c.source, c.source_ref, plan_date, state.as_str(), now()],
+            )?;
+            let t = self.get_task(&task_id)?;
+            if learn {
+                let choice = if plan_date.is_some() { "today" } else { "backlog" };
+                let anchor = plan_date
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(crate::util::today);
+                crate::graph::record(
+                    self,
+                    &crate::graph::Situation::intake(&c.title, &c.source, &anchor),
+                    choice,
+                    None,
+                )?;
+            }
+            Ok(t)
+        })
     }
 
     pub fn reject_candidate(&self, id: &str) -> Result<()> {
@@ -923,25 +1023,27 @@ impl Store {
     }
 
     fn reject_in(&self, id: &str, learn: bool) -> Result<()> {
-        let c = self.get_candidate(id)?;
-        if c.status != "open" {
-            bail!("候補「{}」は既に {} です", c.title, c.status);
-        }
-        self.conn.execute("UPDATE candidates SET status='rejected' WHERE id=?1", params![c.id])?;
-        if let Some(r) = &c.source_ref {
-            self.conn
-                .execute("INSERT OR IGNORE INTO rejected_refs(source_ref) VALUES(?1)", params![r])?;
-        }
-        if learn {
-            let anchor = crate::util::today();
-            crate::graph::record(
-                self,
-                &crate::graph::Situation::intake(&c.title, &c.source, &anchor),
-                "reject",
-                None,
-            )?;
-        }
-        Ok(())
+        self.write_atomic(|| {
+            let c = self.get_candidate(id)?;
+            if c.status != "open" {
+                bail!("候補「{}」は既に {} です", c.title, c.status);
+            }
+            self.conn.execute("UPDATE candidates SET status='rejected' WHERE id=?1", params![c.id])?;
+            if let Some(r) = &c.source_ref {
+                self.conn
+                    .execute("INSERT OR IGNORE INTO rejected_refs(source_ref) VALUES(?1)", params![r])?;
+            }
+            if learn {
+                let anchor = crate::util::today();
+                crate::graph::record(
+                    self,
+                    &crate::graph::Situation::intake(&c.title, &c.source, &anchor),
+                    "reject",
+                    None,
+                )?;
+            }
+            Ok(())
+        })
     }
 
     /// Park a candidate. The row stays, and `rejected_refs` is left untouched.
@@ -954,22 +1056,24 @@ impl Store {
     }
 
     fn shelve_in(&self, id: &str, learn: bool) -> Result<()> {
-        let c = self.get_candidate(id)?;
-        if c.status != "open" {
-            bail!("候補「{}」は既に {} です", c.title, c.status);
-        }
-        self.conn
-            .execute("UPDATE candidates SET status='shelved' WHERE id=?1", params![c.id])?;
-        if learn {
-            let anchor = crate::util::today();
-            crate::graph::record(
-                self,
-                &crate::graph::Situation::intake(&c.title, &c.source, &anchor),
-                "shelve",
-                None,
-            )?;
-        }
-        Ok(())
+        self.write_atomic(|| {
+            let c = self.get_candidate(id)?;
+            if c.status != "open" {
+                bail!("候補「{}」は既に {} です", c.title, c.status);
+            }
+            self.conn
+                .execute("UPDATE candidates SET status='shelved' WHERE id=?1", params![c.id])?;
+            if learn {
+                let anchor = crate::util::today();
+                crate::graph::record(
+                    self,
+                    &crate::graph::Situation::intake(&c.title, &c.source, &anchor),
+                    "shelve",
+                    None,
+                )?;
+            }
+            Ok(())
+        })
     }
 
     // ---------- events ----------
@@ -1045,7 +1149,9 @@ fn migrate(conn: &Connection) -> Result<()> {
         ensure_column(conn, "tasks", column, decl)?;
     }
     conn.execute_batch(crate::graph::GRAPH_SCHEMA)?;
+    conn.execute_batch(crate::learning::SCHEMA)?;
     conn.execute_batch(crate::screen::SCHEMA)?;
+    crate::commitment::migrate(conn)?;
     conn.pragma_update(None, "user_version", 2)?;
     Ok(())
 }

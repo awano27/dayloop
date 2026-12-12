@@ -172,9 +172,10 @@ fn fetch_events(from: NaiveDate, to: NaiveDate) -> Result<Vec<CalendarItem>> {
     let _ = com::call(&items, "Sort", &[com::var_bstr("[Start]")]);
     let from_s = from.format("%Y/%m/%d 00:00").to_string();
     let to_s = (to + chrono::Duration::days(1)).format("%Y/%m/%d 00:00").to_string();
-    let restrict = format!("[Start] >= '{from_s}' AND [End] <= '{to_s}'");
-    let filtered_v = com::call(&items, "Restrict", &[com::var_bstr(&restrict)]).unwrap_or(items_v);
-    let filtered = com::as_dispatch(&filtered_v).unwrap_or(items);
+    let restrict = format!("[Start] < '{to_s}' AND [End] > '{from_s}'");
+    // An unfiltered, capped list can omit every current event and erase the day.
+    let filtered_v = com::call(&items, "Restrict", &[com::var_bstr(&restrict)])?;
+    let filtered = com::as_dispatch(&filtered_v)?;
     let count = com::as_i32(&com::get(&filtered, "Count")?).unwrap_or(0);
     let n = count.min(500);
     let mut out = Vec::new();

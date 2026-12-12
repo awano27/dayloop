@@ -152,7 +152,8 @@ fn judge_one(
     floor: f64,
     body: &str,
 ) -> MinuteLine {
-    match decider.decide(body, choices) {
+    let floor=floor.max(crate::jev::DEFAULT_FLOOR);
+    match decider.decide_for(crate::jev::Input::Minutes, body, choices) {
         crate::jev::JevOutcome::Answer { choice, confidence }
             if confidence >= floor && choice == "決定" =>
         {
@@ -182,7 +183,7 @@ pub fn ingest(store: &Store, text: &str) -> Result<MinuteReport> {
     let cfg = crate::config::load();
     let lines = if cfg.minutes.generator.eq_ignore_ascii_case("llm") && jev_ready(&cfg) {
         let mut decider = crate::jev::HttpDecider {
-            route: cfg.jev.route.clone(),
+            route: crate::jev::route_of(&cfg.jev.route),
             timeout_ms: cfg.jev.timeout_ms,
         };
         let floor = cfg
@@ -222,7 +223,8 @@ pub fn ingest(store: &Store, text: &str) -> Result<MinuteReport> {
 }
 
 fn jev_ready(cfg: &crate::config::Config) -> bool {
-    crate::jev::ready(&cfg.jev.mode, &cfg.jev.route)
+    crate::privacy::ai_allowed(&cfg.jev.route, true)
+        && crate::jev::ready(&cfg.jev.mode, &cfg.jev.route)
 }
 
 #[cfg(test)]
@@ -258,7 +260,13 @@ mod tests {
     fn an_unmarked_line_becomes_an_action_only_when_jev_says_so() {
         struct Pick;
         impl crate::jev::Decider for Pick {
-            fn decide(&mut self, state: &str, _choices: &[String]) -> crate::jev::JevOutcome {
+            fn decide(&mut self, _: &str, _: &[String]) -> crate::jev::JevOutcome {
+                panic!("minutes require body consent")
+            }
+            fn decide_for(
+                &mut self, input: crate::jev::Input, state: &str, _choices: &[String],
+            ) -> crate::jev::JevOutcome {
+                assert_eq!(input, crate::jev::Input::Minutes);
                 if state == "見積を直す" {
                     crate::jev::JevOutcome::Answer {
                         choice: "決定".into(),

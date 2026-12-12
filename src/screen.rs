@@ -443,7 +443,7 @@ fn judge(body: &str, folded: bool, send: bool, decider: Option<&mut dyn Decider>
     let mut confs = Vec::new();
     for (instructions, choices, escape) in questions {
         let state = format!("問: {instructions}\n文章:\n{sample}");
-        match decider.decide(&state, &choices) {
+        match decider.decide_for(crate::jev::Input::Capture, &state, &choices) {
             JevOutcome::Answer { choice, confidence } => {
                 if choices.iter().any(|c| c == &choice) {
                     picks.push(choice);
@@ -1297,10 +1297,14 @@ fn run_wincli(exe: &std::path::Path, args: &[String]) -> std::result::Result<Str
 
 fn run_capture(store: &Store, reader: &mut dyn ScreenReader, send: bool) -> Result<String> {
     if send {
-        if !crate::jev::ready(&crate::config::load().jev.mode, &crate::config::load().jev.route) {
+        let cfg = crate::config::load();
+        if !crate::privacy::ai_allowed(&cfg.jev.route, true) {
+            let report = capture(store, reader, false, None)?;
+            return Ok(format!("本文の外部送信が許可されていないため、ローカルで処理しました。\n{report}"));
+        }
+        if !crate::jev::ready(&cfg.jev.mode, &cfg.jev.route) {
             return capture(store, reader, true, None);
         }
-        let cfg = crate::config::load();
         let mut decider = crate::jev::HttpDecider {
             route: crate::jev::route_of(&cfg.jev.route),
             timeout_ms: cfg.jev.timeout_ms,
@@ -1350,7 +1354,13 @@ mod tests {
         calls: usize,
     }
     impl Decider for Scripted {
-        fn decide(&mut self, state: &str, choices: &[String]) -> JevOutcome {
+        fn decide(&mut self, _: &str, _: &[String]) -> JevOutcome {
+            panic!("captures require body consent")
+        }
+        fn decide_for(
+            &mut self, input: crate::jev::Input, state: &str, choices: &[String],
+        ) -> JevOutcome {
+            assert_eq!(input, crate::jev::Input::Capture);
             assert!(state.contains("文章"));
             assert!(choices.iter().any(|c| c == "unknown" || c == "needs_check" || c == "insufficient" || c == "ask_person"));
             self.calls += 1;
@@ -1370,7 +1380,7 @@ mod tests {
     }
 
     fn temp_store() -> (tempfile_dir::Guard, Store) {
-        let _lock = LOCK.lock().unwrap();
+        let _lock = crate::paths::TEST_HOME.lock().unwrap_or_else(|err| err.into_inner());
         let dir = std::env::temp_dir().join(format!("dayloop-screen-{}", ulid::Ulid::new()));
         std::fs::create_dir_all(&dir).unwrap();
         let prev = std::env::var("DAYLOOP_HOME").ok();
@@ -1466,6 +1476,20 @@ mod tests {
         assert!(codes.contains("not_sent"));
         assert!(codes.contains("folded"));
         assert_eq!(deadline_quote("明日までに見てください"), None);
+        // The accepted title is an extract of the capture. Later daily AI
+        // decisions, including a tie where the title is a choice, must skip it.
+        let capture_id: String = store.connection().query_row(
+            "SELECT id FROM screen_captures", [], |row| row.get(0),
+        ).unwrap();
+        accept(&store, &capture_id).unwrap();
+        let date = "2099-01-07";
+        crate::jev::grow(&store, date, &mut scripted, 0.7).unwrap();
+        let candidate = store.open_candidates().unwrap().pop().unwrap();
+        let task = store.accept_candidate(&candidate.id, Some(date)).unwrap();
+        crate::jev::grow(&store, date, &mut scripted, 0.7).unwrap();
+        let other = store.add_task("手入力", None, None, "manual", None, Some(date)).unwrap();
+        assert_eq!(crate::jev::tie_hint(&mut scripted, &other, &task), None);
+        assert_eq!(scripted.calls, 0);
         drop(g);
     }
 
@@ -1679,9 +1703,6 @@ mod tests {
         drop(g);
     }
 }
-
-#[cfg(test)]
-static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tempfile_dir {

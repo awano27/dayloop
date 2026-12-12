@@ -145,10 +145,13 @@ fn finished_meeting_prep_is_done_and_a_future_one_is_not() {
             Some(date),
         )
         .unwrap();
-    let early = observe::apply_day(&store, date, &BTreeMap::new(), "10:30").unwrap();
+    let map = BTreeMap::from([("outlook:cal:cal-1:prep".into(), observe::Sight::Open)]);
+    let early =
+        observe::apply_day(&store, date, &map, instant("2026-09-22T10:30:00+09:00")).unwrap();
     assert_eq!(early, 0);
     assert_eq!(store.get_task(&prep.id).unwrap().state, State::Planned);
-    let late = observe::apply_day(&store, date, &BTreeMap::new(), "12:00").unwrap();
+    let late =
+        observe::apply_day(&store, date, &map, instant("2026-09-22T12:00:00+09:00")).unwrap();
     assert_eq!(late, 1);
     let done = store.get_task(&prep.id).unwrap();
     assert_eq!(done.state, State::Done);
@@ -158,4 +161,10 @@ fn finished_meeting_prep_is_done_and_a_future_one_is_not() {
     );
     let sit = graph::Situation::from_task(&done, "close");
     assert!(graph::resolve(&store, &sit).unwrap().is_none());
+}
+
+fn instant(value: &str) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .unwrap()
+        .with_timezone(&chrono::Utc)
 }

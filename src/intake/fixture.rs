@@ -48,10 +48,7 @@ impl Source for FixtureSource {
         Ok(self
             .events
             .iter()
-            .filter(|e| {
-                let d = e.start.date_naive();
-                d >= from && d <= to
-            })
+            .filter(|e| super::overlaps_days(e, from, to))
             .cloned()
             .collect())
     }

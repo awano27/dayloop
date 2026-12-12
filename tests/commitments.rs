@@ -664,3 +664,165 @@ fn unreadable_fixture_records_failure_without_claiming_no_reply() {
     assert!(list["pending_updates"].as_array().unwrap().is_empty());
     assert!(list["commitments"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn waiting_is_neither_done_nor_a_daily_carry() {
+    let h = Home::new();
+    let d = "2099-01-06";
+    let task = ok(h.tool("add_task", &json!({"title":"Review", "date":d})));
+    let mut r = register("one", "Estimate", "2100-01-07T15:00:00+09:00");
+    r["blocked_task_ids"] = json!([task["id"]]);
+    let c = ok(h.cli("register", &r))["commitment"].clone();
+    let out = h.command().args(["next", "--date", d]).output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("相手待ち 1 件")
+            && text.contains("Estimate")
+            && !text.contains("未完了はありません"),
+        "{text}"
+    );
+    let args = json!({"date":d});
+    let today = ok(h.tool("get_today", &args));
+    assert_eq!(today["waiting_count"], 1);
+    assert!(today["next_task"].is_null());
+    for op in ["start_task", "finish_task"] {
+        assert!(h.tool(op, &json!({"id":task["id"]}))["error"].is_string());
+    }
+    let close = ok(h.tool("close_day", &args));
+    let q = &close["questions"][0];
+    assert_eq!(q["kind"], "waiting_task");
+    let mut input = q["options"][0]["args"].clone();
+    assert!(h.tool("continue_waiting", &input)["error"].is_string());
+    input["confirmed"] = json!(true);
+    let mut stale = input.clone();
+    stale["expected_links"][0]["revision"] = json!(99);
+    assert!(h.tool("continue_waiting", &stale)["error"].is_string());
+    let child = ok(h.tool("continue_waiting", &input));
+    assert_eq!(child["state"], "backlog");
+    assert_eq!(child["carried_count"], 0);
+    assert!(h.tool("continue_waiting", &input)["error"].is_string());
+    assert_eq!(ok(h.tool("close_day", &args))["closed"], true);
+    let journal = std::fs::read_to_string(h.0.join("days/2099-01-06.md")).unwrap();
+    assert!(journal.contains("相手待ち継続") && journal.contains("Estimate"));
+    let schedule = json!({"id":child["id"],"date":"2099-01-07"});
+    assert!(h.tool("schedule_task", &schedule)["error"].is_string());
+    let reply = ingest("one-reply", "reply", &c, "2026-10-03T01:00:00Z");
+    let p = ok(h.cli("ingest", &reply));
+    ok(h.cli("apply", &apply("accept-reply", &p["update"], &c)));
+    assert_eq!(ok(h.tool("schedule_task", &schedule))["state"], "planned");
+    assert_eq!(
+        ok(h.tool("get_today", &args))["tasks"][0]["state"],
+        "waiting"
+    );
+}
+
+#[test]
+fn enter_on_waiting_task_records_wait_instead_of_completion() {
+    let h = Home::new();
+    let task = ok(h.tool("add_task", &json!({"title":"Review","date":"2099-01-06"})));
+    let mut r = register("enter", "Review", "2100-01-07T15:00:00+09:00");
+    r["blocked_task_ids"] = json!([task["id"]]);
+    ok(h.cli("register", &r));
+    let mut child = h
+        .command()
+        .args(["close", "--date", "2099-01-06"])
+        .env("DAYLOOP_INTERACTIVE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    let view = ok(h.tool("get_today", &json!({"date":"2099-01-06"})));
+    assert_eq!(view["tasks"][0]["state"], "waiting");
+    assert!(view["day"]["closed_at"].is_string());
+}
+
+#[test]
+fn old_credentials_and_config_do_not_grant_permissions() {
+    let h = Home::new();
+    let cfg = h.0.join("config.toml");
+    std::fs::write(&cfg, "[jev]\nmode='on'\n[intake]\noutlook=true").unwrap();
+    let run = |args: &[&str]| {
+        let output = h
+            .command()
+            .env("DAYLOOP_JEV_API_KEY", "dummy-not-a-secret")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output);
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(!text.contains("dummy-not-a-secret"));
+        text
+    };
+    assert!(run(&["privacy"]).contains("AI 送信先 なし"));
+    let mock = ok(h.tool("sync_sources", &json!({})));
+    assert_eq!(mock["sources"], json!([]));
+    for name in ["github", "chat", "devops", "jira", "outlook"] {
+        assert!(run(&["intake", name]).contains("未許可"));
+    }
+    assert!(run(&["privacy", "--allow", "jira"]).contains("未保存"));
+    assert!(!h.0.join("permissions.toml").exists());
+    run(&["privacy", "--allow", "jira", "--confirm"]);
+    assert!(run(&["privacy"]).contains("連携先 jira / AI 送信先 なし"));
+    run(&["privacy", "--ai", dayloop::jev::TYPESAFE_ROUTE, "--confirm"]);
+    assert!(run(&["privacy"]).contains("連携先 なし / AI 送信先 https://"));
+    std::fs::write(
+        &cfg,
+        "[jev]\nmode='on'\nroute='https://example.invalid/new'",
+    )
+    .unwrap();
+    assert!(run(&["privacy"]).contains("AI 送信先 なし"));
+    std::fs::write(&cfg, "[bad").unwrap();
+    assert!(run(&["privacy"]).contains("AI 送信先 なし"));
+    run(&["privacy", "--local", "--confirm"]);
+    assert!(!h.0.join("ai-audit.jsonl").exists());
+}
+
+#[test]
+fn quick_preview_never_registers_and_wait_uses_short_task_id() {
+    let h = Home::new();
+    for flag in ["--preview", "--yes"] {
+        let out = h
+            .command()
+            .args(["quick", "明日までに報告 30分", flag])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(if flag == "--preview" { 0 } else { 2 })
+        );
+        assert_eq!(ok(h.tool("get_today", &json!({})))["tasks"], json!([]));
+    }
+    let draft = ok(h.tool(
+        "parse_entry",
+        &json!({"text":"田中さんに仕様書を依頼した。明日15時に確認"}),
+    ));
+    assert_eq!(draft["kind"], "wait");
+    let out = h
+        .command()
+        .args(["quick", "明日までに報告 30分", "--confirm"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let t = ok(h.tool("get_today", &json!({})))["tasks"][0].clone();
+    assert_eq!(t["estimate_min"], 30);
+    let short = dayloop::util::short(t["id"].as_str().unwrap());
+    let out = h
+        .command()
+        .args([
+            "wait",
+            "見積",
+            "--who",
+            "A社",
+            "--check",
+            "明日15時",
+            "--task",
+            short,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(ok(h.tool("get_today", &json!({})))["waiting_count"], 1);
+}

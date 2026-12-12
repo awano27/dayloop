@@ -30,10 +30,7 @@ impl Source for Loaded {
         Ok(self
             .events
             .iter()
-            .filter(|event| {
-                let day = event.start.date_naive();
-                day >= from && day <= to
-            })
+            .filter(|event| crate::intake::overlaps_days(event, from, to))
             .cloned()
             .collect())
     }

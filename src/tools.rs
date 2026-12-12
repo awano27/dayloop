@@ -11,6 +11,26 @@ use crate::util::{next_workday, parse_date, resolve_date};
 
 pub fn list() -> Vec<Value> {
     let mut tools = vec![
+        tool("learned_rules","有効な判断・過去の判断・直近100件の適用記録・指定週の評価。",obj(&[("date",str_date())],&[])),
+        tool("edit_rule","本人の確認後、表示したルールだけを変更する。ask は毎回確認。",obj(&[
+            ("edge_id",str_id()),("choice",schema("string","options から選択")),("support",schema("integer","表示時の support")),
+            ("reason",schema("string","変更理由")),("confirmed",schema("boolean","本人による確認"))],
+            &["edge_id","choice","support","reason","confirmed"])),
+        tool("review_decision","適用済みの自動判断の正誤を本人が評価。",obj(&[
+            ("activity_id",str_id()),("correct",schema("boolean","正しい場合 true")),("confirmed",schema("boolean","本人による確認"))],
+            &["activity_id","correct","confirmed"])),
+        tool("followup_draft", "相手待ちの催促文をローカルで作成。送信しない。", obj(&[("commitment_id",str_id())],&["commitment_id"])),
+        tool("record_reply", "本人が確認した返答を記録。関連タスクは完了しない。",obj(&[
+            ("commitment_id",str_id()),("op_id",schema("string","操作ID。再試行は同じ値")),
+            ("expected_revision",schema("integer","表示された版番号")),("occurred_at",schema("string","返答を確認した時刻 RFC3339")),
+            ("evidence",schema("string","返答を確認した根拠")),("confirmed",schema("boolean","本人の確認"))
+        ], &["commitment_id","op_id","expected_revision","occurred_at","evidence","confirmed"])),
+        tool("adjust_estimate","未確定の仕事の残り時間を変更。現在の状態と見積を照合する。",obj(&[
+            ("id",str_id()),("estimate_min",schema("integer","残りの分数。1分以上")),
+            ("previous_min",schema("integer","表示時の見積。未見積なら省略")),
+            ("state",schema("string","表示時の状態"))],&["id","estimate_min","state"])),
+        tool("replan", "残りの空き枠に合わせ、作業可能な時刻と要調整の仕事を提案。台帳は変更しない。", obj(&[("date",str_date())],&[])),
+        tool("parse_entry", "短い日本語から仕事または相手待ちを下書き。保存せず、本人の確認後に add_task または commitment_register を使う。", obj(&[("text",schema("string","明日までに報告 30分 など"))],&["text"])),
         tool("get_today", "今日（または指定日）のタスクと Day の状態、未処理候補数、未クローズの過去日を返す。会話の最初に呼ぶ。", obj(&[("date", str_date())], &[])),
         tool("plan_day", "朝に呼ぶ。未クローズ日・候補・未計画・今日の予定と questions を返す。本人に1問ずつ聞き、options の tool と needs で反映してから confirm_plan する。", obj(&[("date", str_date())], &[])),
         tool("confirm_plan", "plan_day の確認事項に回答したあと、最後の確定質問の plan_revision と日付で計画を確定する。未回答や表示後の変更があれば再表示を要求する。", obj(&[("date", str_date()), ("plan_revision", schema("string", "plan_day の確定質問が返した表示内容の版"))], &["plan_revision"])),
@@ -18,13 +38,19 @@ pub fn list() -> Vec<Value> {
         tool("schedule_task", "未計画のタスクを指定日の予定に入れる。plan_day の backlog 質問への回答。", obj(&[("id", str_id()), ("date", schema("string", "予定日 YYYY-MM-DD"))], &["id", "date"])),
         tool("start_task", "タスクを進行中にする。未計画なら date（省略時は今日）の予定に入れてから着手する。", obj(&[("id", str_id()), ("date", str_date())], &["id"])),
         tool("finish_task", "タスクを完了にする。close_day の「完了」回答。", obj(&[("id", str_id()), ("evidence", schema("string", "完了の根拠（PR URL など）"))], &["id"])),
+        tool("continue_waiting", "本人確認後、相手待ちを日誌に記録して未計画に戻す。持ち越し回数は変えない。", obj(&[
+            ("id", str_id()), ("expected_links", json!({"type":"array","items":{"type":"object"},"description":"質問にある待ち相手と版番号の一覧をそのまま返す"})),
+            ("confirmed", schema("boolean","本人の確認"))], &["id","expected_links","confirmed"])),
         tool("set_not_done", "タスクを未完了にする。reason は空にできない。", obj(&[("id", str_id()), ("reason", schema("string", "未完了の理由"))], &["id", "reason"])),
         tool("carry_over", "タスクを持ち越す。3回目以降は error=carry_blocked と question を返す（例外にしない）。期限変更は reschedule_due を付ける。", obj(&[("id", str_id()), ("reason", schema("string", "持ち越し理由")), ("to", schema("string", "持ち越し先 YYYY-MM-DD")), ("reschedule_due", schema("string", "新しい期限。付けると持ち越し回数をリセット"))], &["id", "reason"])),
         tool("drop_task", "タスクを取り下げる。reason は空にできない。", obj(&[("id", str_id()), ("reason", schema("string", "取り下げ理由"))], &["id", "reason"])),
         tool("split_task", "タスクを2つ以上に分割する。元は取り下げ、titles が to（省略時は次の営業日）の予定になる。持ち越し上限の解消に使う。", obj(&[("id", str_id()), ("titles", json!({"type":"array","items":{"type":"string"},"description":"分割後のタイトル（2つ以上）"})), ("reason", schema("string", "分割理由")), ("to", schema("string", "分割先 YYYY-MM-DD"))], &["id", "titles", "reason"])),
         tool("check_in", "昼に呼ぶ。進行中・未着手と questions を返す。本人に1問ずつ聞き、options の tool と needs で反映する。", obj(&[("date", str_date())], &[])),
         tool("close_day", "夕方に呼ぶ。closed は既に閉じた事実、pending_count と questions は現在の未回答。閉じた後の確認も消さない。本人に1問ずつ聞き、options の tool と needs で回答して再実行する。", obj(&[("date", str_date())], &[])),
-        tool("retro_week", "週末に呼ぶ。週の集計・日別・持ち越し上位と、carried_count>=3 の open タスクの questions を返す。", obj(&[("date", str_date())], &[])),
+        tool("retro_week", "週の集計・前週比・次の提案・メモ・日別と持ち越し上限の質問を返す。", obj(&[("date", str_date())], &[])),
+        tool("save_retro_note", "本人が確認した振り返りメモを保存。古い内容での上書きを防ぐ。",obj(&[
+            ("date",str_date()),("note",schema("string","今週のメモ")),("previous_note",schema("string","元のメモ。未登録なら省略")),
+            ("confirmed",schema("boolean","本人による確認"))],&["date","note","confirmed"])),
         tool("list_candidates", "採用/却下待ちの候補を返す。age_days と stale（7日以上）付き。", obj(&[], &[])),
         tool("add_candidate", "候補箱に追加する。同じ source_ref が既にあるか却下済みなら skipped を返す。", obj(&[("title", schema("string", "候補のタイトル")), ("source", schema("string", "teams / outlook / meeting / alert / manual")), ("source_ref", schema("string", "元メッセージ等への参照"))], &["title", "source"])),
         tool("accept_candidate", "候補をタスクにする。backlog=true なら未計画、そうでなければ date（省略時は今日）の予定。", obj(&[("id", str_id()), ("date", str_date()), ("backlog", schema("boolean", "未計画に入れる"))], &["id"])),
@@ -108,7 +134,27 @@ fn call(store: &Store, name: &str, args: &Value) -> Result<Value> {
         return crate::commitment::dispatch(store, name, args);
     }
     match name {
+        "learned_rules" => crate::learning::view(store, &date_arg(args)?),
+        "edit_rule" => crate::learning::edit(store, args),
+        "review_decision" => crate::learning::review(store, args),
+        "followup_draft" => crate::followup::draft(store, &req_str(args, "commitment_id")?),
+        "record_reply" => crate::followup::record_reply(store, args),
+        "parse_entry" => crate::quick::parse(&req_str(args, "text")?, chrono::Local::now()),
         "get_today" => engine::today_view(store, &date_arg(args)?),
+        "replan" => Ok(serde_json::to_value(crate::capacity::plan(
+            store,
+            &date_arg(args)?,
+        )?)?),
+        "adjust_estimate" => {
+            let t = store.adjust_estimate(
+                &req_str(args, "id")?,
+                opt_i64(args, "estimate_min").ok_or_else(|| anyhow!("分数を指定してください"))?,
+                opt_i64(args, "previous_min"),
+                &req_str(args, "state")?,
+            )?;
+            export_task(store, &t)?;
+            Ok(serde_json::to_value(t)?)
+        }
         "plan_day" => {
             let d = date_arg(args)?;
             observe_first(store, &d)?;
@@ -160,6 +206,18 @@ fn call(store: &Store, name: &str, args: &Value) -> Result<Value> {
             let t = store.transition(&t.id, State::InProgress, None, None)?;
             export_task(store, &t)?;
             Ok(serde_json::to_value(t)?)
+        }
+        "continue_waiting" => {
+            if !opt_bool(args, "confirmed") {
+                anyhow::bail!("本人の確認が必要です");
+            }
+            let t = store.get_task(&req_str(args, "id")?)?;
+            let links = args["expected_links"]
+                .as_array()
+                .ok_or_else(|| anyhow!("expected_links が必要です"))?;
+            let child = store.continue_waiting(&t.id, links)?;
+            export_task(store, &t)?;
+            Ok(serde_json::to_value(child)?)
         }
         "finish_task" => {
             let id = req_str(args, "id")?;
@@ -253,6 +311,7 @@ fn call(store: &Store, name: &str, args: &Value) -> Result<Value> {
             engine::close_status_view(store, &d, &status)
         }
         "retro_week" => engine::retro_view(store, &date_arg(args)?),
+        "save_retro_note" => crate::weekly::save_note(store,args),
         "list_candidates" => {
             let cands = store.open_candidates()?;
             Ok(json!(cands
@@ -309,8 +368,7 @@ fn call(store: &Store, name: &str, args: &Value) -> Result<Value> {
 fn observe_first(store: &Store, date: &str) -> Result<()> {
     let cfg = crate::config::load();
     let map = crate::observe::load_map(&cfg.observe)?;
-    let now = chrono::Local::now().format("%H:%M").to_string();
-    crate::observe::apply_day(store, date, &map, &now)?;
+    crate::observe::apply_day(store, date, &map, chrono::Utc::now())?;
     Ok(())
 }
 

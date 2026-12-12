@@ -129,7 +129,7 @@ fn get(conn: &Connection, id: &str) -> Result<Value> {
         .context("commitment not found; exact ID required")?;
     Ok(serde_json::from_str(&data)?)
 }
-fn all(conn: &Connection) -> Result<Vec<Value>> {
+pub(crate) fn all(conn: &Connection) -> Result<Vec<Value>> {
     let mut st = conn.prepare("SELECT data FROM commitments ORDER BY id")?;
     let rows = st.query_map([], |r| r.get::<_, String>(0))?;
     rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
@@ -143,23 +143,11 @@ fn task_ids(conn: &Connection, v: &Value, key: &str) -> Result<Value> {
         .with_context(|| format!("{key} must be an array"))?;
     let mut roots = Vec::<String>::new();
     for id in ids {
-        let mut id = id.as_str().context("task ID must be a string")?.to_string();
-        let mut visited = std::collections::HashSet::new();
-        loop {
-            if !visited.insert(id.clone()) {
-                bail!("task ancestry cycle");
-            }
-            let parent: Option<String> = conn
-                .query_row("SELECT carried_from FROM tasks WHERE id=?1", [&id], |r| {
-                    r.get(0)
-                })
-                .optional()?
-                .context("task not found; exact ID required")?;
-            match parent {
-                Some(p) => id = p,
-                None => break,
-            }
-        }
+        // Start from the specified task. A split sibling is not a descendant.
+        let id = id.as_str().context("task ID must be a string")?.to_string();
+        conn.query_row("SELECT 1 FROM tasks WHERE id=?1", [&id], |_| Ok(()))
+            .optional()?
+            .context("task not found; exact ID required")?;
         if !roots.contains(&id) {
             roots.push(id);
         }
@@ -186,19 +174,40 @@ fn presented(conn: &Connection, mut v: Value) -> Result<Value> {
     v["blocked_task_ids"] = json!(descendants(conn, &v["blocked_task_roots"])?);
     Ok(v)
 }
-pub fn blocked_task_ids(store: &Store) -> Result<Vec<String>> {
-    let mut out = Vec::new();
+/// The same active links drive the UI and the guard inside task transactions.
+pub fn blockers(store: &Store) -> Result<std::collections::BTreeMap<String, Vec<Value>>> {
+    let mut out = std::collections::BTreeMap::<String, Vec<Value>>::new();
     let conn = store.connection();
     for v in all(conn)? {
         if v["status"] == "waiting" {
             for id in descendants(conn, &v["blocked_task_roots"])? {
-                if !out.contains(&id) {
-                    out.push(id);
-                }
+                out.entry(id).or_default().push(json!({
+                    "id": v["id"], "revision": v["revision"], "next_check": v["next_check"],
+                    "counterparty": v["counterparty"], "request": v["request"]
+                }));
             }
         }
     }
     Ok(out)
+}
+
+pub fn blocked_task_ids(store: &Store) -> Result<Vec<String>> {
+    Ok(blockers(store)?.into_keys().collect())
+}
+
+pub fn wait_summary(links: &[Value]) -> String {
+    links
+        .iter()
+        .map(|link| {
+            format!(
+                "{} / {} / 次回確認 {}",
+                link["counterparty"].as_str().unwrap_or_default(),
+                link["request"].as_str().unwrap_or_default(),
+                crate::util::local_datetime(link["next_check"].as_str().unwrap_or_default())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("、")
 }
 /// Human promise decisions cannot be replayed from a task's learned daily graph.
 pub fn protected_task_ids(store: &Store) -> Result<Vec<String>> {
@@ -237,6 +246,22 @@ fn persist(
     action: &str,
     evidence: &str,
 ) -> Result<()> {
+    if after["status"] == "waiting" {
+        for id in after["blocked_task_roots"].as_array().into_iter().flatten() {
+            if before
+                .and_then(|b| b["blocked_task_roots"].as_array())
+                .is_some_and(|old| old.contains(id))
+            {
+                continue;
+            }
+            let valid: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND state IN ('backlog','planned','in_progress'))",
+                [id.as_str()], |r| r.get(0))?;
+            if !valid {
+                bail!("終了済みの仕事には相手待ちを設定できません");
+            }
+        }
+    }
     conn.execute("INSERT INTO commitments(id,revision,status,next_check,data) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,status=excluded.status,next_check=excluded.next_check,data=excluded.data",
         params![after["id"].as_str(),after["revision"].as_i64(),after["status"].as_str(),after["next_check"].as_str(),after.to_string()])?;
     conn.execute("INSERT INTO commitment_decisions(id,commitment_id,update_id,action,before_data,after_data,evidence,decided_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
@@ -259,7 +284,9 @@ fn pending(conn: &Connection) -> Result<Vec<Value>> {
 /// Stable ledger data for plan freshness, excluding random question operation
 /// IDs and the advancing clock. Future promises also change the reviewed state.
 pub(crate) fn plan_state(store: &Store) -> Result<Value> {
-    Ok(json!({"commitments":all(store.connection())?,"pending_updates":pending(store.connection())?,"sync":syncs(store.connection())?}))
+    Ok(
+        json!({"commitments":all(store.connection())?,"pending_updates":pending(store.connection())?,"sync":syncs(store.connection())?}),
+    )
 }
 fn ingest(conn: &Connection, args: &Value) -> Result<Value> {
     strict(
@@ -537,7 +564,7 @@ fn apply(conn: &Connection, args: &Value) -> Result<Value> {
             }
             "reply" => {
                 after["status"] = json!("replied");
-                after["reply"] = json!({"content":update.get("request").unwrap_or(&update["evidence"]),"evidence":update["evidence"],"source":update["source"],"source_ref":update["source_ref"],"received_at":update["occurred_at"]});
+                after["reply"] = json!({"content":update.get("request").filter(|v|v.is_string()).unwrap_or(&update["evidence"]),"evidence":update["evidence"],"source":update["source"],"source_ref":update["source_ref"],"received_at":update["occurred_at"]});
                 if let Some(next) = update.get("next_check") {
                     after["next_check"] = next.clone();
                 } else if before["next_check_guard_at"].as_str().is_none_or(|local| {
@@ -822,7 +849,7 @@ pub fn due_questions(store: &Store, at: &str) -> Result<Vec<Value>> {
             reject_needs = vec!["confirmed"];
         }
         reject_needs.push("evidence");
-        questions.push(json!({"kind":"commitment_update","target_id":update["id"],"title":current.as_ref().map(|c|c["request"].clone()).unwrap_or_else(||update.get("request").cloned().unwrap_or(json!("依頼への変更"))),
+        questions.push(json!({"kind":"commitment_update","update":update,"target_id":update["id"],"title":current.as_ref().map(|c|c["request"].clone()).unwrap_or_else(||update.get("request").cloned().unwrap_or(json!("依頼への変更"))),
             "question":format!("{} の {} を確認してください。依頼元: {} / 現在: {} / 変更案: {} / 対応候補(自動統合なし): {}",update["source"],update["kind"],update["source_ref"],current.as_ref().unwrap_or(&Value::Null),update,if target.is_none()&&!new{json!(all(conn)?.into_iter().filter(|v|v["status"]=="waiting"||v["status"]=="replied").map(|v|json!({"id":v["id"],"revision":v["revision"],"request":v["request"],"source_ref":v["source_ref"]})).collect::<Vec<_>>())}else{json!([])}),"default":0,
             "options":[{"label":"後で確認する","tool":null,"args":{},"needs":[]},{"label":"変更を確認して適用","tool":"commitment_apply","args":args,"needs":needs},{"label":"適用せず記録","tool":"commitment_apply","args":reject,"needs":reject_needs}]}));
     }

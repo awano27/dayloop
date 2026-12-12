@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use crate::model::{Candidate, State, Task};
 use crate::store::{Store, CANDIDATE_STALE_DAYS, MAX_CARRY};
-use crate::util::{days_since, short, week_range};
+use crate::util::{days_since, short};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Choice {
@@ -41,6 +41,38 @@ fn id_args(id: &str) -> Value {
 }
 
 impl Question {
+    pub fn close_or_wait(t: &Task, links: Option<&Vec<Value>>) -> Self {
+        let Some(links) = links else {
+            return Self::close_task(t);
+        };
+        Self {
+            kind: "waiting_task".into(),
+            target_id: t.id.clone(),
+            title: t.title.clone(),
+            question: format!(
+                "{} は相手待ちです。{}。待ちを継続しますか",
+                t.title,
+                crate::commitment::wait_summary(links)
+            ),
+            default: 0,
+            options: vec![
+                choice(
+                    "相手待ちを継続（未計画に戻す）",
+                    Some("continue_waiting"),
+                    json!({"id":t.id, "expected_links":links}),
+                    &["confirmed"],
+                ),
+                choice("約束を確認してから決める", None, json!({}), &[]),
+                choice(
+                    "この仕事だけ取り下げる",
+                    Some("drop_task"),
+                    id_args(&t.id),
+                    &["reason"],
+                ),
+            ],
+        }
+    }
+
     pub fn close_task(t: &Task) -> Self {
         let id = id_args(&t.id);
         Self {
@@ -213,6 +245,20 @@ pub fn today_view(store: &Store, date: &str) -> Result<Value> {
     let cands = store.open_candidates()?;
     let unclosed = store.unclosed_days_before(date)?;
     let events = store.events_for_day(date)?;
+    let blocked = crate::commitment::blocked_task_ids(store)?;
+    let capacity = crate::capacity::calculate(
+        date,
+        &tasks,
+        &events,
+        &blocked,
+        chrono::Local::now().naive_local(),
+        &crate::config::load().schedule,
+    )?;
+    let next = capacity.first(&tasks, &blocked);
+    let waiting = tasks
+        .iter()
+        .filter(|t| t.state.is_open() && blocked.contains(&t.id))
+        .count();
     with_commitments(
         store,
         date,
@@ -220,6 +266,9 @@ pub fn today_view(store: &Store, date: &str) -> Result<Value> {
             "date": date,
             "day": day,
             "tasks": tasks,
+            "next_task": next,
+            "capacity": capacity,
+            "waiting_count": waiting,
             "events": events,
             "open_candidate_count": cands.len(),
             "unclosed_days": unclosed,
@@ -236,6 +285,7 @@ fn plan_view_in_snapshot(store: &Store, date: &str) -> Result<Value> {
     let mut unclosed_out = Vec::new();
     let mut questions = Vec::new();
     let mut earlier_open = false;
+    let links = crate::commitment::blockers(store)?;
     for d in &unclosed {
         let open = open_in_order(store, d)?;
         if !open.is_empty() {
@@ -243,7 +293,7 @@ fn plan_view_in_snapshot(store: &Store, date: &str) -> Result<Value> {
         }
         unclosed_out.push(json!({ "date": d, "open": open }));
         for t in &open {
-            questions.push(Question::close_task(t));
+            questions.push(Question::close_or_wait(t, links.get(&t.id)));
         }
     }
 
@@ -256,7 +306,9 @@ fn plan_view_in_snapshot(store: &Store, date: &str) -> Result<Value> {
     let backlog = store.backlog()?;
     let blocked = crate::commitment::blocked_task_ids(store)?;
     for t in &backlog {
-        if blocked.contains(&t.id) { continue; }
+        if blocked.contains(&t.id) {
+            continue;
+        }
         questions.push(Question::backlog(t, date));
     }
 
@@ -272,6 +324,7 @@ fn plan_view_in_snapshot(store: &Store, date: &str) -> Result<Value> {
             "candidates": cands.iter().map(candidate_json).collect::<Vec<_>>(),
             "backlog": backlog,
             "planned": planned,
+            "capacity": crate::capacity::plan(store,date)?,
             "events": events,
             "questions": questions,
             "order_tie": order_tie_json(store, date)?,
@@ -280,8 +333,12 @@ fn plan_view_in_snapshot(store: &Store, date: &str) -> Result<Value> {
     let revision = store.plan_revision(date)?;
     view["plan_revision"] = json!(revision);
     if !earlier_open {
-        view["questions"].as_array_mut().expect("questions array")
-            .push(serde_json::to_value(Question::confirm_plan(date, n_open, &revision))?);
+        view["questions"]
+            .as_array_mut()
+            .expect("questions array")
+            .push(serde_json::to_value(Question::confirm_plan(
+                date, n_open, &revision,
+            ))?);
     }
     Ok(view)
 }
@@ -294,13 +351,18 @@ pub fn check_view(store: &Store, date: &str) -> Result<Value> {
         .collect();
     let untouched: Vec<&Task> = open.iter().filter(|t| t.state == State::Planned).collect();
     let blocked = crate::commitment::blocked_task_ids(store)?;
-    let questions: Vec<Question> = untouched.iter().filter(|task| !blocked.contains(&task.id)).map(|t| Question::check_task(t)).collect();
+    let questions: Vec<Question> = untouched
+        .iter()
+        .filter(|task| !blocked.contains(&task.id))
+        .map(|t| Question::check_task(t))
+        .collect();
     with_commitments(
         store,
         date,
         json!({
             "date": date,
             "in_progress": doing,
+            "capacity": crate::capacity::plan(store,date)?,
             "untouched": untouched,
             "questions": questions,
             "order_tie": order_tie_json(store, date)?,
@@ -313,12 +375,21 @@ pub fn close_view(store: &Store, date: &str) -> Result<Value> {
     close_status_view(store, date, &status)
 }
 
-pub fn close_status_view(store: &Store, date: &str, status: &crate::store::DayCloseStatus) -> Result<Value> {
-    let mut questions = status.open.iter().map(|task| serde_json::to_value(Question::close_task(task)))
+pub fn close_status_view(
+    store: &Store,
+    date: &str,
+    status: &crate::store::DayCloseStatus,
+) -> Result<Value> {
+    let links = crate::commitment::blockers(store)?;
+    let mut questions = status
+        .open
+        .iter()
+        .map(|task| serde_json::to_value(Question::close_or_wait(task, links.get(&task.id))))
         .collect::<std::result::Result<Vec<_>, _>>()?;
     questions.extend(status.commitment_questions.clone());
     commitment_metadata(
-        store, &status.evaluated_at,
+        store,
+        &status.evaluated_at,
         json!({
             "date": date,
             "closed": status.closed,
@@ -356,79 +427,11 @@ fn commitment_metadata(store: &Store, at: &str, mut view: Value) -> Result<Value
 }
 
 pub fn retro_view(store: &Store, date: &str) -> Result<Value> {
-    let (from, to) = week_range(date)?;
-    let tasks = store.tasks_in_range(&from, &to)?;
-    let count = |s: State| tasks.iter().filter(|t| t.state == s).count();
-    let done = count(State::Done);
-    let not_done = count(State::NotDone);
-    let carried = count(State::Carried);
-    let dropped = count(State::Dropped);
-    let open = tasks.iter().filter(|t| t.state.is_open()).count();
-    let decided = done + not_done + carried + dropped;
-    let done_rate_pct = if decided > 0 {
-        Some(done * 100 / decided)
-    } else {
-        None
-    };
-
-    let mut by_day = Vec::new();
-    let mut d = crate::util::parse_date(&from)?;
-    let end = crate::util::parse_date(&to)?;
-    while d <= end {
-        let ds = d.format("%Y-%m-%d").to_string();
-        let day: Vec<&Task> = tasks
-            .iter()
-            .filter(|t| t.plan_date.as_deref() == Some(&ds))
-            .collect();
-        if !day.is_empty() {
-            let c = |s: State| day.iter().filter(|t| t.state == s).count();
-            by_day.push(json!({
-                "date": ds,
-                "count": day.len(),
-                "done": c(State::Done),
-                "not_done": c(State::NotDone),
-                "carried": c(State::Carried),
-                "dropped": c(State::Dropped),
-            }));
-        }
-        d += chrono::Duration::days(1);
-    }
-
-    let mut repeat: Vec<&Task> = tasks.iter().filter(|t| t.carried_count >= 2).collect();
-    repeat.sort_by_key(|t| std::cmp::Reverse(t.carried_count));
-    repeat.dedup_by(|a, b| a.title == b.title);
-    let repeat_offenders: Vec<Value> = repeat
-        .iter()
-        .take(5)
-        .map(|t| {
-            json!({
-                "title": t.title,
-                "carried_count": t.carried_count,
-                "state": t.state,
-                "id": t.id,
-            })
-        })
-        .collect();
-
+    let mut report = crate::weekly::report(store, date)?;
     let blocked = store.blocked_carry_tasks()?;
-    let questions: Vec<Question> = blocked.iter().map(Question::carry_blocked).collect();
-
-    Ok(json!({
-        "from": from,
-        "to": to,
-        "totals": {
-            "planned": tasks.len(),
-            "done": done,
-            "not_done": not_done,
-            "carried": carried,
-            "dropped": dropped,
-            "open": open,
-            "done_rate_pct": done_rate_pct,
-        },
-        "by_day": by_day,
-        "repeat_offenders": repeat_offenders,
-        "blocked": blocked,
-        "questions": questions,
-        "carry_limit": MAX_CARRY,
-    }))
+    let questions: Vec<_> = blocked.iter().map(Question::carry_blocked).collect();
+    report["blocked"] = json!(blocked);
+    report["questions"] = json!(questions);
+    report["carry_limit"] = json!(MAX_CARRY);
+    Ok(report)
 }

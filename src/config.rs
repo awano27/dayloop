@@ -4,7 +4,9 @@ use serde::Deserialize;
 use crate::paths;
 
 pub const DEFAULT_TOML: &str = r#"[schedule]
+# No external access until separately enabled with dayloop privacy.
 plan  = "08:30"
+work_start = "09:00"
 check = "13:00"
 close = "18:00"
 retro = "Fri 18:30"
@@ -26,7 +28,7 @@ meeting_prep_only_required = true
 mode = "on"
 route = ""
 timeout_ms = 2000
-send_body = false
+# AI destination and body consent are controlled by dayloop privacy.
 
 [observe]
 fixture = ""
@@ -109,6 +111,8 @@ impl Default for IntakeConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Schedule {
+    #[serde(default = "default_work_start")]
+    pub work_start: String,
     #[serde(default = "default_plan")]
     pub plan: String,
     #[serde(default = "default_check")]
@@ -124,6 +128,7 @@ pub struct Schedule {
 impl Default for Schedule {
     fn default() -> Self {
         Self {
+            work_start: default_work_start(),
             plan: default_plan(),
             check: default_check(),
             close: default_close(),
@@ -147,6 +152,9 @@ impl Default for Notify {
     }
 }
 
+fn default_work_start() -> String {
+    "09:00".into()
+}
 fn default_plan() -> String {
     "08:30".into()
 }
@@ -185,7 +193,7 @@ pub struct JevConfig {
     pub route: String,
     #[serde(default = "default_jev_timeout")]
     pub timeout_ms: u64,
-    /// Set only after the eval sheet in docs/jev-eval.md. Absent means no auto-commit.
+    /// Automatic choices require explicit consent and at least jev::DEFAULT_FLOOR.
     #[serde(default)]
     pub commit_confidence: Option<f64>,
     #[serde(default)]
@@ -233,15 +241,21 @@ fn default_keywords() -> Vec<String> {
     .collect()
 }
 
-pub fn load() -> Config {
-    let p = paths::config_path();
-    match std::fs::read_to_string(&p) {
-        Ok(s) => toml::from_str(&s).unwrap_or_else(|e| {
-            eprintln!("config.toml が読めないため既定値を使います: {e}");
-            Config::default()
-        }),
-        Err(_) => Config::default(),
+pub fn checked() -> Result<Config> {
+    match std::fs::read_to_string(paths::config_path()) {
+        Ok(s) => {
+            toml::from_str(&s).map_err(|_| anyhow::anyhow!("config.toml の形式を確認してください"))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+        Err(e) => Err(e.into()),
     }
+}
+
+pub fn load() -> Config {
+    checked().unwrap_or_else(|_| {
+        eprintln!("config.toml を読めないため外部連携を停止し、既定値を使います");
+        Config::default()
+    })
 }
 
 pub fn init() -> Result<()> {

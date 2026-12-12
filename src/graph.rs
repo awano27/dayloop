@@ -1,5 +1,5 @@
 //! Decision graph. A human answer grows an edge. The next matching node skips the question.
-//! Jev output never calls [`record`].
+//! Explicitly enabled Jev decisions are tracked separately from rule reuse.
 
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension};
@@ -94,7 +94,7 @@ impl Situation {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Learned {
     pub id: String,
     pub to_choice: String,
@@ -139,9 +139,19 @@ fn node_id(store: &Store, kind: &str, key: &str) -> Result<String> {
     Ok(id)
 }
 
-fn activate(store: &Store, node_id: &str, choice: &str, reason: Option<&str>) -> Result<String> {
+pub(crate) fn activate(
+    store: &Store,
+    node_id: &str,
+    choice: &str,
+    reason: Option<&str>,
+) -> Result<String> {
     let conn = store.connection();
     let now = util::now();
+    conn.execute(
+        "DELETE FROM approved_rules WHERE node_id=?1 AND edge_id NOT IN (
+                    SELECT id FROM graph_edges WHERE node_id=?1 AND to_choice=?2 AND active=1)",
+        params![node_id, choice],
+    )?;
     if let Some(id) = conn
         .query_row(
             "SELECT id FROM graph_edges WHERE node_id=?1 AND to_choice=?2",
@@ -186,6 +196,9 @@ fn note_sender(store: &Store, sender: &str, choice: &str, reason: Option<&str>) 
     if key.is_empty() {
         return Ok(());
     }
+    if asks(store, "sender", key)? {
+        return Ok(());
+    }
     let node = node_id(store, "sender", key)?;
     let conn = store.connection();
     let hit = ulid::Ulid::new().to_string();
@@ -207,20 +220,31 @@ fn note_sender(store: &Store, sender: &str, choice: &str, reason: Option<&str>) 
     Ok(())
 }
 
-/// Remember a human answer. Title and situation become active immediately.
+fn asks(store: &Store, kind: &str, key: &str) -> Result<bool> {
+    Ok(active_edge(store, kind, key)?.is_some_and(|edge| edge.to_choice == "ask"))
+}
+
+/// A user's "always ask" choice survives ordinary decisions. Don't create
+/// more specific rules that would silently bypass a paused matching rule.
 /// A sender edge becomes active only after two answers in a row with the same choice.
 pub fn record(store: &Store, sit: &Situation, choice: &str, reason: Option<&str>) -> Result<()> {
+    if resolve(store, sit)?.is_some_and(|edge| edge.to_choice == "ask") {
+        return Ok(());
+    }
     let title = node_id(store, "title", &title_key(&sit.title))?;
     activate(store, &title, choice, reason)?;
-    let situation = node_id(store, "situation", &situation_key(sit))?;
-    activate(store, &situation, choice, reason)?;
+    let key = situation_key(sit);
+    if !asks(store, "situation", &key)? {
+        let situation = node_id(store, "situation", &key)?;
+        activate(store, &situation, choice, reason)?;
+    }
     if let Some(sender) = &sit.sender {
         note_sender(store, sender, choice, reason)?;
     }
     Ok(())
 }
 
-fn active_edge(store: &Store, kind: &str, key: &str) -> Result<Option<Learned>> {
+pub(crate) fn active_edge(store: &Store, kind: &str, key: &str) -> Result<Option<Learned>> {
     let conn = store.connection();
     let node = conn
         .query_row(
@@ -420,45 +444,74 @@ fn apply_task_choice(store: &Store, t: &Task, edge: &Learned) -> Result<bool> {
 
 /// A learned task completion is history, not permission to close another task.
 pub(crate) fn can_reuse_automatic_task_choice(edge: &Learned) -> bool {
-    edge.to_choice != "done"
+    !matches!(edge.to_choice.as_str(), "done" | "ask")
 }
 
 pub fn apply_known_tasks(store: &Store, date: &str) -> Result<usize> {
-    let protected = crate::commitment::protected_task_ids(store)?;
-    let ids: Vec<String> = store
-        .open_tasks_for_day(date)?
-        .into_iter()
-        .filter(|task| !protected.contains(&task.id))
-        .map(|t| t.id)
-        .collect();
-    let mut n = 0;
-    for id in ids {
-        let t = store.get_task(&id)?;
-        if !t.state.is_open() {
-            continue;
+    store.write_atomic(|| {
+        let protected = crate::commitment::protected_task_ids(store)?;
+        let mut n = 0;
+        for t in store.open_tasks_for_day(date)? {
+            if !protected.contains(&t.id) {
+                n += reuse_task(store, &t)?;
+            }
         }
-        let sit = Situation::from_task(&t, "close");
-        let Some(edge) = resolve(store, &sit)? else {
-            continue;
-        };
-        if !can_reuse_automatic_task_choice(&edge) {
-            continue;
-        }
-        if apply_task_choice(store, &t, &edge)? {
-            n += 1;
-        }
+        Ok(n)
+    })
+}
+
+// A single action must not close unrelated work merely because its date,
+// source or sender matches. Only a deliberate edit can enable wider reuse.
+fn permitted_match(store: &Store, edge: &Learned) -> Result<bool> {
+    Ok(store.connection().query_row(
+        "SELECT n.kind='title' OR EXISTS(SELECT 1 FROM approved_rules a WHERE a.node_id=n.id AND a.edge_id=e.id)
+           FROM graph_edges e JOIN graph_nodes n ON n.id=e.node_id WHERE e.id=?1",
+        [&edge.id],|r|r.get(0))?)
+}
+
+pub(crate) fn reuse_task(store: &Store, t: &Task) -> Result<usize> {
+    if !t.state.is_open() {
+        return Ok(0);
     }
-    Ok(n)
+    let sit = Situation::from_task(t, "close");
+    let Some(edge) = resolve(store, &sit)? else {
+        return Ok(0);
+    };
+    if !permitted_match(store, &edge)?
+        || !can_reuse_automatic_task_choice(&edge)
+        || (edge.to_choice == "start" && t.state == State::InProgress)
+    {
+        return Ok(0);
+    }
+    if !apply_task_choice(store, t, &edge)? {
+        return Ok(0);
+    }
+    crate::learning::log(store, &edge.id, Some(&t.id), "reuse", None)?;
+    Ok(1)
 }
 
 pub fn apply_known_candidates(store: &Store, date: &str) -> Result<usize> {
     let cands = store.open_candidates()?;
     let mut n = 0;
     for c in cands {
+        n += apply_candidate_rule(store, &c, date)?;
+    }
+    Ok(n)
+}
+
+pub(crate) fn apply_candidate_rule(
+    store: &Store,
+    c: &crate::model::Candidate,
+    date: &str,
+) -> Result<usize> {
+    store.write_atomic(|| {
         let sit = Situation::intake(&c.title, &c.source, date);
         let Some(edge) = resolve(store, &sit)? else {
-            continue;
+            return Ok(0);
         };
+        if !permitted_match(store, &edge)? || store.get_candidate(&c.id)? != *c {
+            return Ok(0);
+        }
         match edge.to_choice.as_str() {
             "today" => {
                 store.accept_candidate_silent(&c.id, Some(date))?;
@@ -468,52 +521,104 @@ pub fn apply_known_candidates(store: &Store, date: &str) -> Result<usize> {
             }
             "shelve" => store.shelve_candidate_silent(&c.id)?,
             "reject" => store.reject_candidate_silent(&c.id)?,
-            _ => continue,
+            _ => return Ok(0),
         }
-        n += 1;
-    }
-    Ok(n)
+        crate::learning::log(store, &edge.id, Some(&c.id), "reuse", None)?;
+        Ok(1)
+    })
 }
 
 impl Store {
     pub fn revise_task(&self, id: &str, choice: &str, reason: Option<&str>) -> Result<Task> {
-        let t = self.get_task(id)?;
-        let target = if t.state.is_open() {
-            t.clone()
-        } else {
-            self.open_child(&t.id)?.unwrap_or(t.clone())
-        };
-        let mut sit = Situation::from_task(&target, "close");
-        sit.title = t.title.clone();
+        self.revise_with_origin(id, choice, reason, None)
+    }
+
+    pub(crate) fn revise_with_origin(
+        &self,
+        id: &str,
+        choice: &str,
+        reason: Option<&str>,
+        confidence: Option<f64>,
+    ) -> Result<Task> {
+        if !matches!(choice, "done" | "not_done" | "carry" | "drop" | "start") {
+            anyhow::bail!("選択肢が不正です: {choice}");
+        }
         let code = match reason {
             Some(r) => Some(reason::canonical_code(r)?),
             None => None,
         };
-        record(self, &sit, choice, code.as_deref())?;
-        let edge = resolve(self, &sit)?.ok_or_else(|| anyhow::anyhow!("枝が書けませんでした"))?;
-        if target.state.is_open() {
-            apply_task_choice(self, &target, &edge)?;
+        if matches!(choice, "not_done" | "carry" | "drop") && code.is_none() {
+            anyhow::bail!("{choice} には理由が必須です");
         }
-        self.get_task(&target.id)
+        self.write_atomic(|| {
+            let t = self.get_task(id)?;
+            if confidence.is_some()
+                && (!t.state.is_open()
+                    || crate::commitment::protected_task_ids(self)?.contains(&t.id))
+            {
+                anyhow::bail!("判断中にタスクの状態が変わりました");
+            }
+            let target = if t.state.is_open() {
+                t.clone()
+            } else {
+                self.open_child(&t.id)?.unwrap_or(t.clone())
+            };
+            let mut sit = Situation::from_task(&target, "close");
+            sit.title = t.title.clone();
+            if let Some(existing) = resolve(self, &sit)? {
+                anyhow::ensure!(
+                    existing.to_choice != "ask",
+                    "判断が変更されています。毎回確認を解除するには学習履歴から変更してください"
+                );
+            }
+            record(self, &sit, choice, code.as_deref())?;
+            let edge =
+                resolve(self, &sit)?.ok_or_else(|| anyhow::anyhow!("枝が書けませんでした"))?;
+            if target.state.is_open() && !apply_task_choice(self, &target, &edge)? {
+                anyhow::bail!("{choice} を適用できませんでした。判断は変更していません");
+            }
+            crate::learning::log(
+                self,
+                &edge.id,
+                Some(&target.id),
+                if confidence.is_some() { "jev" } else { "edit" },
+                confidence,
+            )?;
+            self.get_task(&target.id)
+        })
     }
 
     pub fn revise_candidate(&self, id: &str, choice: &str) -> Result<crate::model::Candidate> {
-        let c = self.get_candidate(id)?;
-        let anchor = util::today();
-        record(self, &Situation::intake(&c.title, &c.source, &anchor), choice, None)?;
-        if c.status == "open" {
-            match choice {
-                "today" => {
-                    self.accept_candidate_silent(&c.id, Some(&anchor))?;
+        anyhow::ensure!(
+            matches!(choice, "today" | "backlog" | "shelve" | "reject"),
+            "候補の判断が不正です"
+        );
+        self.write_atomic(|| {
+            let c = self.get_candidate(id)?;
+            let anchor = util::today();
+            let sit = Situation::intake(&c.title, &c.source, &anchor);
+            anyhow::ensure!(
+                resolve(self, &sit)?.is_none_or(|e| e.to_choice != "ask"),
+                "毎回確認を解除するには学習履歴から変更してください"
+            );
+            record(self, &sit, choice, None)?;
+            if c.status == "open" {
+                match choice {
+                    "today" => {
+                        self.accept_candidate_silent(&c.id, Some(&anchor))?;
+                    }
+                    "backlog" => {
+                        self.accept_candidate_silent(&c.id, None)?;
+                    }
+                    "shelve" => self.shelve_candidate_silent(&c.id)?,
+                    "reject" => self.reject_candidate_silent(&c.id)?,
+                    _ => unreachable!(),
                 }
-                "backlog" => {
-                    self.accept_candidate_silent(&c.id, None)?;
-                }
-                "shelve" => self.shelve_candidate_silent(&c.id)?,
-                "reject" => self.reject_candidate_silent(&c.id)?,
-                _ => {}
             }
-        }
-        self.get_candidate(&c.id)
+            let edge =
+                resolve(self, &sit)?.ok_or_else(|| anyhow::anyhow!("判断を保存できません"))?;
+            crate::learning::log(self, &edge.id, Some(&c.id), "edit", None)?;
+            self.get_candidate(&c.id)
+        })
     }
 }

@@ -1,6 +1,6 @@
 //! The daily loop: plan (morning) → check (midday) → close (evening) → retro (weekly).
-//! Every decision is made by the person; the code only refuses to move on while
-//! something is still undecided.
+//! Ask for unresolved tasks and promises after permitted observation and rule
+//! reuse. An unanswered question can never be treated as consent.
 
 use std::io::{self, BufRead, IsTerminal, Write};
 
@@ -10,7 +10,7 @@ use crate::engine::Question;
 use crate::graph;
 use crate::model::{State, Task};
 use crate::store::{CarryBlocked, Store, CANDIDATE_STALE_DAYS, MAX_CARRY};
-use crate::util::{days_since, hhmm, next_workday, parse_date, short, week_range};
+use crate::util::{days_since, hhmm, next_workday, parse_date, short};
 
 pub struct Ui {
     interactive: bool,
@@ -189,13 +189,18 @@ pub fn print_day(store: &Store, date: &str) -> Result<()> {
     let open = tasks.iter().filter(|t| t.state.is_open()).count();
     println!("== {date}");
     let ledger = crate::commitment::dispatch(store, "commitment_list", &serde_json::json!({}))?;
+    let blocked = crate::commitment::blocked_task_ids(store)?;
     for promise in ledger["commitments"].as_array().into_iter().flatten() {
         if matches!(promise["status"].as_str(), Some("settled" | "cancelled")) {
             continue;
         }
         println!(
-            "   約束 {} / {} / 次回確認 {} / {}",
-            promise["id"], promise["status"], promise["next_check"], promise["request"]
+            "   {} {} / {} / 次回確認 {} / {}",
+            if promise["status"] == "waiting" { "相手待ち" } else { "返答あり" },
+            short(promise["id"].as_str().unwrap_or_default()),
+            promise["counterparty"].as_str().unwrap_or_default(),
+            crate::util::local_datetime(promise["next_check"].as_str().unwrap_or("未指定")),
+            promise["request"].as_str().unwrap_or_default()
         );
     }
     match &day {
@@ -212,6 +217,9 @@ pub fn print_day(store: &Store, date: &str) -> Result<()> {
         _ => println!("   計画未確定 / 未確定 {open} 件"),
     }
     let events = store.events_for_day(date)?;
+    if open > 0 {
+        crate::capacity::plan(store,date)?.describe(store,false)?;
+    }
     if !events.is_empty() {
         println!("   [今日の予定]");
         for e in &events {
@@ -237,6 +245,7 @@ pub fn print_day(store: &Store, date: &str) -> Result<()> {
         State::Planned,
         State::Done,
         State::NotDone,
+        State::Waiting,
         State::Carried,
         State::Dropped,
     ];
@@ -260,7 +269,7 @@ pub fn print_day(store: &Store, date: &str) -> Result<()> {
                 "     {}  {}{}{}{}",
                 short(&t.id),
                 t.title,
-                meta(t),
+                if t.state.is_open() && blocked.contains(&t.id) { format!("{} [相手待ち]", meta(t)) } else { meta(t) },
                 overdue,
                 reason
             );
@@ -404,7 +413,7 @@ fn print_jev_hints(store: &Store, date: &str) {
         {
             return;
         }
-        if let Some(choice) = crate::order::tie_hint(&mut decider, &a.title, &b.title) {
+        if let Some(choice) = crate::jev::tie_hint(&mut decider, a, b) {
             let other = if choice == a.title {
                 &b.title
             } else {
@@ -422,8 +431,7 @@ fn option_labels(q: &Question) -> Vec<&str> {
 fn apply_observations(store: &Store, date: &str) -> Result<()> {
     let cfg = crate::config::load();
     let map = crate::observe::load_map(&cfg.observe)?;
-    let now = chrono::Local::now().format("%H:%M").to_string();
-    crate::observe::apply_day(store, date, &map, &now)?;
+    crate::observe::apply_day(store, date, &map, chrono::Utc::now())?;
     Ok(())
 }
 
@@ -440,9 +448,25 @@ pub fn close_ritual(store: &Store, ui: &Ui, date: &str) -> Result<Outcome> {
         .collect::<Vec<_>>();
     println!("== {date} のクローズ: 未確定 {} 件", open.len());
     commitment_ritual(store, ui, date)?;
+    let links = crate::commitment::blockers(store)?;
     for t in open {
-        let q = Question::close_task(&t);
+        let q = Question::close_or_wait(&t, links.get(&t.id));
         let labels = option_labels(&q);
+        if let Some(waiting) = links.get(&t.id) {
+            match ui.choose(&q.question, &labels) {
+                Some(0) => {
+                    store.continue_waiting(&t.id, waiting)?;
+                    println!("  -> 相手待ち継続。持ち越し回数は変わりません");
+                }
+                Some(2) => {
+                    if let Some(r) = ui.text("取り下げる理由") {
+                        store.transition(&t.id, State::Dropped, Some(&r), None)?;
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
         match ui.choose(&q.question, &labels) {
             None => {},
             Some(0) => {
@@ -604,6 +628,7 @@ pub fn check_ritual(store: &Store, ui: &Ui, date: &str) -> Result<Outcome> {
         println!("   進行中  {}  {}{}", short(&t.id), t.title, meta(t));
     }
     let mut pending = commitment_ritual(store, ui, date)?;
+    crate::capacity::plan(store,date)?.describe(store,false)?;
     let blocked = crate::commitment::blocked_task_ids(store)?;
     for t in untouched {
         if blocked.contains(&t.id) { continue; }
@@ -638,60 +663,73 @@ pub fn check_ritual(store: &Store, ui: &Ui, date: &str) -> Result<Outcome> {
 
 /// Weekly: numbers, repeat offenders, a note.
 pub fn retro_ritual(store: &Store, ui: &Ui, date: &str) -> Result<Outcome> {
-    let (from, to) = week_range(date)?;
-    let tasks = store.tasks_in_range(&from, &to)?;
-    let count = |s: State| tasks.iter().filter(|t| t.state == s).count();
-    let done = count(State::Done);
-    let not_done = count(State::NotDone);
-    let carried = count(State::Carried);
-    let dropped = count(State::Dropped);
-    let open = tasks.iter().filter(|t| t.state.is_open()).count();
-    let decided = done + not_done + carried + dropped;
-    println!("== 振り返り {from} 〜 {to}");
-    println!("   予定 {}  完了 {done}  未完了 {not_done}  持ち越し {carried}  取り下げ {dropped}  未確定 {open}", tasks.len());
-    if decided > 0 {
+    let report = crate::weekly::report(store, date)?;
+    let now = &report["totals"];
+    let prev = &report["previous"]["totals"];
+    let display = |v: &serde_json::Value, unit: &str| {
+        v.as_i64()
+            .map_or_else(|| "—".to_string(), |n| format!("{n}{unit}"))
+    };
+    println!(
+        "== 振り返り {} 〜 {}",
+        report["from"].as_str().unwrap_or(""),
+        report["to"].as_str().unwrap_or("")
+    );
+    println!(
+        "   予定 {}  完了 {}  未完了 {}  持ち越し {}  取り下げ {}  相手待ち継続 {}  未確定 {}",
+        now["planned"],
+        now["done"],
+        now["not_done"],
+        now["carried"],
+        now["dropped"],
+        now["waiting"],
+        now["open"]
+    );
+    println!("   選択週 / 前週");
+    for (label, path, unit) in [
+        ("予定全体の完了率", "/plan_completion_pct", "%"),
+        ("確定分の完了率", "/done_rate_pct", "%"),
+        ("持ち越し", "/carried", "件"),
+        ("期限超過", "/overdue", "件"),
+        ("確認時刻の到来", "/commitments/due_checks", "件"),
+        ("集計時点の未確認", "/commitments/outstanding_checks", "件"),
+        ("初回返答までの平均", "/commitments/average_reply_min", "分"),
+        ("初回返答の件数", "/commitments/first_replies", "件"),
+        ("自動判断の修正率", "/learning/correction_pct", "%"),
+        ("評価済みの誤り率", "/learning/error_pct", "%"),
+        ("本人が評価した件数", "/learning/reviewed", "件"),
+    ] {
+        let get = |v: &serde_json::Value| {
+            display(v.pointer(path).unwrap_or(&serde_json::Value::Null), unit)
+        };
+        println!("   {label}　{} / {}", get(now), get(prev));
+    }
+    println!("   日付         予定  完了  未完了  持越  取下  待ち");
+    for d in report["by_day"].as_array().into_iter().flatten() {
         println!(
-            "   完了率 {}%（確定した {decided} 件のうち）",
-            done * 100 / decided
+            "   {}  {:>4}  {:>4}  {:>6}  {:>4}  {:>4}  {:>4}",
+            d["date"].as_str().unwrap_or(""),
+            d["count"],
+            d["done"],
+            d["not_done"],
+            d["carried"],
+            d["dropped"],
+            d["waiting"]
         );
     }
-    println!();
-    println!("   日付         予定  完了  未完了  持越  取下");
-    let mut d = parse_date(&from)?;
-    let end = parse_date(&to)?;
-    while d <= end {
-        let ds = d.format("%Y-%m-%d").to_string();
-        let day: Vec<&Task> = tasks
-            .iter()
-            .filter(|t| t.plan_date.as_deref() == Some(&ds))
-            .collect();
-        if !day.is_empty() {
-            let c = |s: State| day.iter().filter(|t| t.state == s).count();
-            println!(
-                "   {ds}  {:>4}  {:>4}  {:>6}  {:>4}  {:>4}",
-                day.len(),
-                c(State::Done),
-                c(State::NotDone),
-                c(State::Carried),
-                c(State::Dropped)
-            );
-        }
-        d += chrono::Duration::days(1);
+    for t in report["repeat_offenders"].as_array().into_iter().flatten() {
+        println!(
+            "   持ち越し {}回  {}  [{}]",
+            t["carried_count"],
+            t["title"].as_str().unwrap_or(""),
+            State::parse(t["state"].as_str().unwrap_or("")).map_or("", State::label_ja)
+        );
     }
-    let mut repeat: Vec<&Task> = tasks.iter().filter(|t| t.carried_count >= 2).collect();
-    repeat.sort_by_key(|t| std::cmp::Reverse(t.carried_count));
-    repeat.dedup_by(|a, b| a.title == b.title);
-    if !repeat.is_empty() {
-        println!();
-        println!("   持ち越しが多いタスク:");
-        for t in repeat.iter().take(5) {
-            println!(
-                "     {}回  {}  [{}]",
-                t.carried_count,
-                t.title,
-                t.state.label_ja()
-            );
-        }
+    for text in report["actions"].as_array().into_iter().flatten() {
+        println!("   提案　{}", text.as_str().unwrap_or(""));
+    }
+    if let Some(note) = report["note"].as_str() {
+        println!("   メモ　{note}");
     }
 
     let mut pending = 0usize;
@@ -714,7 +752,12 @@ pub fn retro_ritual(store: &Store, ui: &Ui, date: &str) -> Result<Outcome> {
 
     if let Some(note) = ui.line("振り返りメモ（空でも可）") {
         if !note.is_empty() {
-            store.set_retro(&to, &note)?;
+            crate::weekly::save_note(
+                store,
+                &serde_json::json!({
+                    "date":date,"previous_note":report["note"],"note":note,"confirmed":true
+                }),
+            )?;
             println!("  -> 記録しました");
         }
     }
