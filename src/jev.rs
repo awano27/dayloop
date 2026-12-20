@@ -247,6 +247,9 @@ fn grow_candidates(
     let choices: Vec<String> = CANDIDATE_CHOICES.iter().map(|s| (*s).to_string()).collect();
     let mut n = 0;
     for c in store.open_candidates()? {
+        if crate::work::needs_review(store, &c)? {
+            continue;
+        }
         let sit = Situation::intake(&c.title, &c.source, date);
         if let Some(edge) = graph::resolve(store, &sit)? {
             match edge.to_choice.as_str() {
@@ -272,7 +275,8 @@ fn grow_candidates(
             continue;
         }
         n += store.write_atomic(|| {
-            if store.get_candidate(&c.id)? != c || graph::resolve(store, &sit)?.is_some() {
+            if store.get_candidate(&c.id)? != c || graph::resolve(store, &sit)?.is_some()
+                || crate::work::needs_review(store, &c)? {
                 return Ok(0);
             }
             graph::record(store, &sit, &choice, None)?;

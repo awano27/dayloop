@@ -41,6 +41,21 @@ fn id_args(id: &str) -> Value {
 }
 
 impl Question {
+    pub(crate) fn job_pending(t: &Task) -> Self {
+        let limited = t.carried_count >= MAX_CARRY;
+        let carry = if limited {
+            choice("期限を変えて依頼ごと持ち越す", Some("carry_over"), id_args(&t.id), &["reason", "reschedule_due"])
+        } else {
+            choice("AI依頼ごと持ち越す", Some("carry_over"), id_args(&t.id), &["reason"])
+        };
+        Self {
+            kind:"ai_job".into(),target_id:t.id.clone(),title:t.title.clone(),
+            question:format!("{} のAI依頼が残っています。完了・取消は本人が「AI依頼」で確認してください",t.title),
+            default:0,
+            options:vec![choice("本人がAI依頼を確認してから決める",None,json!({}),&[]),carry],
+        }
+    }
+
     pub fn close_or_wait(t: &Task, links: Option<&Vec<Value>>) -> Self {
         let Some(links) = links else {
             return Self::close_task(t);
@@ -185,7 +200,7 @@ impl Question {
         }
     }
 
-    pub fn check_task(t: &Task) -> Self {
+    pub fn check_task(t: &Task, revision:&Value) -> Self {
         let id = id_args(&t.id);
         Self {
             kind: "check_task".into(),
@@ -194,7 +209,8 @@ impl Question {
             question: format!("未着手  {}  {}", short(&t.id), t.title),
             default: 0,
             options: vec![
-                choice("今日中にやる", None, json!({}), &[]),
+                choice("今日中にやる",Some("work_check"),json!({"date":t.plan_date,"task_id":t.id,
+                    "revision":revision,"op_id":ulid::Ulid::new().to_string()}), &["confirmed"]),
                 choice("今から着手", Some("start_task"), id.clone(), &[]),
                 choice("持ち越す", Some("carry_over"), id.clone(), &["reason"]),
                 choice("取り下げる", Some("drop_task"), id.clone(), &["reason"]),
@@ -246,20 +262,13 @@ pub fn today_view(store: &Store, date: &str) -> Result<Value> {
     let unclosed = store.unclosed_days_before(date)?;
     let events = store.events_for_day(date)?;
     let blocked = crate::commitment::blocked_task_ids(store)?;
-    let capacity = crate::capacity::calculate(
-        date,
-        &tasks,
-        &events,
-        &blocked,
-        chrono::Local::now().naive_local(),
-        &crate::config::load().schedule,
-    )?;
+    let capacity = crate::capacity::plan(store, date)?;
     let next = capacity.first(&tasks, &blocked);
     let waiting = tasks
         .iter()
         .filter(|t| t.state.is_open() && blocked.contains(&t.id))
         .count();
-    with_commitments(
+    let mut view=with_commitments(
         store,
         date,
         json!({
@@ -273,7 +282,10 @@ pub fn today_view(store: &Store, date: &str) -> Result<Value> {
             "open_candidate_count": cands.len(),
             "unclosed_days": unclosed,
         }),
-    )
+    )?;
+    view["resumes"]=crate::work::resume::list(store)?;
+    view["brief"]=crate::work::brief::overview(store,date,&view,&capacity,&tasks,next)?;
+    Ok(view)
 }
 
 pub fn plan_view(store: &Store, date: &str) -> Result<Value> {
@@ -286,6 +298,7 @@ fn plan_view_in_snapshot(store: &Store, date: &str) -> Result<Value> {
     let mut questions = Vec::new();
     let mut earlier_open = false;
     let links = crate::commitment::blockers(store)?;
+    let jobs = crate::work::jobs::active(store)?;
     for d in &unclosed {
         let open = open_in_order(store, d)?;
         if !open.is_empty() {
@@ -293,7 +306,8 @@ fn plan_view_in_snapshot(store: &Store, date: &str) -> Result<Value> {
         }
         unclosed_out.push(json!({ "date": d, "open": open }));
         for t in &open {
-            questions.push(Question::close_or_wait(t, links.get(&t.id)));
+            questions.push(if jobs.contains_key(&t.id) { Question::job_pending(t) }
+                else { Question::close_or_wait(t, links.get(&t.id)) });
         }
     }
 
@@ -350,11 +364,11 @@ pub fn check_view(store: &Store, date: &str) -> Result<Value> {
         .filter(|t| t.state == State::InProgress)
         .collect();
     let untouched: Vec<&Task> = open.iter().filter(|t| t.state == State::Planned).collect();
-    let blocked = crate::commitment::blocked_task_ids(store)?;
+    let checks=crate::work::brief::checks(store,date)?;
     let questions: Vec<Question> = untouched
         .iter()
-        .filter(|task| !blocked.contains(&task.id))
-        .map(|t| Question::check_task(t))
+        .filter(|task| checks[&task.id]["answered"]==false)
+        .map(|t| Question::check_task(t,&checks[&t.id]["revision"]))
         .collect();
     with_commitments(
         store,
@@ -381,10 +395,12 @@ pub fn close_status_view(
     status: &crate::store::DayCloseStatus,
 ) -> Result<Value> {
     let links = crate::commitment::blockers(store)?;
+    let jobs = crate::work::jobs::active(store)?;
     let mut questions = status
         .open
         .iter()
-        .map(|task| serde_json::to_value(Question::close_or_wait(task, links.get(&task.id))))
+        .map(|task| serde_json::to_value(if jobs.contains_key(&task.id) { Question::job_pending(task) }
+            else { Question::close_or_wait(task, links.get(&task.id)) }))
         .collect::<std::result::Result<Vec<_>, _>>()?;
     questions.extend(status.commitment_questions.clone());
     commitment_metadata(
@@ -429,7 +445,10 @@ fn commitment_metadata(store: &Store, at: &str, mut view: Value) -> Result<Value
 pub fn retro_view(store: &Store, date: &str) -> Result<Value> {
     let mut report = crate::weekly::report(store, date)?;
     let blocked = store.blocked_carry_tasks()?;
-    let questions: Vec<_> = blocked.iter().map(Question::carry_blocked).collect();
+    let jobs = crate::work::jobs::active(store)?;
+    let questions: Vec<_> = blocked.iter().map(|t| if jobs.contains_key(&t.id) {
+        Question::job_pending(t)
+    } else { Question::carry_blocked(t) }).collect();
     report["blocked"] = json!(blocked);
     report["questions"] = json!(questions);
     report["carry_limit"] = json!(MAX_CARRY);

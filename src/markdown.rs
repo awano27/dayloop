@@ -7,6 +7,12 @@ use crate::paths;
 use crate::store::{Store, CANDIDATE_STALE_DAYS};
 use crate::util::{days_since, hhmm};
 
+// Imported text is content. Keep it on its own row and prevent it from
+// introducing an editable task, section or a second identity on re-import.
+fn inline(s: &str) -> String {
+    s.replace(['\r','\n'], " ").replace('<', "&lt;").replace('>', "&gt;")
+}
+
 /// Routine refreshes preserve historical journals, including hand edits.
 /// Explicit export and first closure deliberately use `export` instead.
 pub fn export_if_open(store: &Store, date: &str) -> Result<()> {
@@ -36,8 +42,8 @@ pub fn export(store: &Store, date: &str) -> Result<std::path::PathBuf> {
                 "- {}-{} {}{}\n",
                 hhmm(&e.start),
                 hhmm(&e.end),
-                e.subject,
-                loc
+                inline(&e.subject),
+                inline(&loc)
             ));
         }
         out.push('\n');
@@ -55,17 +61,17 @@ pub fn export(store: &Store, date: &str) -> Result<std::path::PathBuf> {
     }
     for t in open {
         let mark = if t.state == State::InProgress { "着手中 " } else { "" };
-        out.push_str(&format!("- [ ] {mark}{}{} <!-- id:{} -->\n", t.title, meta(t), t.id));
+        out.push_str(&format!("- [ ] {mark}{}{} <!-- id:{} -->\n", inline(&t.title), meta(t), t.id));
     }
     for t in done {
-        out.push_str(&format!("- [x] {}{} <!-- id:{} -->\n", t.title, meta(t), t.id));
+        out.push_str(&format!("- [x] {}{} <!-- id:{} -->\n", inline(&t.title), meta(t), t.id));
     }
     for t in other {
-        let reason = t.state_reason.as_deref().unwrap_or("");
+        let reason = inline(t.state_reason.as_deref().unwrap_or(""));
         out.push_str(&format!(
             "- [-] {}: {}{} ({reason}) <!-- id:{} -->\n",
             t.state.label_ja(),
-            t.title,
+            inline(&t.title),
             meta(t),
             t.id
         ));
@@ -78,7 +84,7 @@ pub fn export(store: &Store, date: &str) -> Result<std::path::PathBuf> {
             let stale = if age >= CANDIDATE_STALE_DAYS { " **放置**" } else { "" };
             out.push_str(&format!(
                 "- {} （{}、{age}日前）{stale} <!-- cand:{} -->\n",
-                c.title, c.source, c.id
+                inline(&c.title), inline(&c.source), c.id
             ));
         }
     }
@@ -95,7 +101,7 @@ pub fn export(store: &Store, date: &str) -> Result<std::path::PathBuf> {
                 d.closed_at.as_deref().map(hhmm).unwrap_or("未")
             ));
             if let Some(n) = &d.retro_note {
-                out.push_str(&format!("- 振り返り: {n}\n"));
+                out.push_str(&format!("- 振り返り: {}\n", inline(n)));
             }
         }
         None => {
@@ -111,7 +117,7 @@ pub fn export(store: &Store, date: &str) -> Result<std::path::PathBuf> {
 fn meta(t: &crate::model::Task) -> String {
     let mut m = Vec::new();
     if let Some(d) = &t.due {
-        m.push(format!("期限 {d}"));
+        m.push(format!("期限 {}", inline(d)));
     }
     if t.carried_count > 0 {
         m.push(format!("持ち越し{}回", t.carried_count));

@@ -18,12 +18,16 @@ fn snapshot(store: &Store) -> Result<Value> {
             .collect::<Vec<_>>());
         view["backlog"] = json!(store.backlog()?);
         view["revision"] = json!(store.plan_revision(&date)?);
+        view["portfolio"] = crate::work::portfolio(store)?;
+        view["calendar"] = crate::work::calendar::view(store, &date)?;
+        view["timing"] = crate::work::timing::view(store)?;
         let links = commitment::blockers(store)?;
         view["blockers"] = json!(links);
         view["paused_until"] = json!(reminders::paused_until(store)?);
         Ok(view)
     })?;
     view["now"] = json!(util::now());
+    view["planning_at"] = json!(crate::demo::planning_now().format("%Y-%m-%dT%H:%M:%S").to_string());
     view["privacy"] = json!(privacy::current());
     view["initialized"] = json!(privacy::initialized());
     view["demo"] = json!(crate::demo::active());
@@ -80,7 +84,17 @@ fn handle(store: &Store, action: &str, args: &Value) -> Result<Value> {
             let status = store.close_day_with_journal(&date)?;
             engine::close_status_view(store, &date, &status)
         }
-        "learned_rules"
+        "work_portfolio" | "work_delivery" | "work_suggest" | "work_link" | "work_submit"
+        | "work_day" | "work_calendar"
+        | "work_compare" | "work_accept"
+        | "work_brief" | "work_check"
+        | "work_resumes" | "work_resume"
+        | "work_forecast" | "work_advance" | "work_dependency" | "work_dependencies"
+        | "work_report"
+        | "work_timing" | "work_insights" | "work_clock" | "work_time_review" | "work_allowance"
+        | "work_decisions" | "work_correct"
+        | "work_jobs" | "work_job_draft" | "work_job_decide"
+        | "learned_rules"
         | "edit_rule"
         | "review_decision"
         | "followup_draft"

@@ -505,6 +505,9 @@ pub(crate) fn apply_candidate_rule(
     date: &str,
 ) -> Result<usize> {
     store.write_atomic(|| {
+        if crate::work::needs_review(store, c)? {
+            return Ok(0);
+        }
         let sit = Situation::intake(&c.title, &c.source, date);
         let Some(edge) = resolve(store, &sit)? else {
             return Ok(0);

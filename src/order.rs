@@ -103,7 +103,7 @@ pub fn day_tasks(store: &Store, date: &str) -> Result<Vec<Task>> {
     Ok(tasks)
 }
 
-fn apply_saved_first_tie(
+pub(crate) fn apply_saved_first_tie(
     store: &Store,
     today: &str,
     spans: &[(NaiveTime, NaiveTime)],
@@ -137,8 +137,7 @@ fn apply_saved_first_tie(
 pub fn next_open(store: &Store, date: &str) -> Result<Option<Task>> {
     let blocked = crate::commitment::blocked_task_ids(store)?;
     let tasks = day_tasks(store, date)?;
-    let events = store.events_for_day(date)?;
-    let plan = crate::capacity::calculate(date,&tasks,&events,&blocked,chrono::Local::now().naive_local(),&crate::config::load().schedule)?;
+    let plan = crate::capacity::plan(store,date)?;
     Ok(plan.first(&tasks,&blocked).cloned())
 }
 

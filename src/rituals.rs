@@ -148,6 +148,9 @@ fn commitment_ritual(store: &Store, ui: &Ui, date: &str) -> Result<usize> {
                             answered = false;
                         }
                     },
+                    Some(value) if need == "received_items" => {
+                        args[need] = serde_json::json!(value.split(['、', ',']).map(str::trim).collect::<Vec<_>>());
+                    }
                     Some(value) => args[need] = serde_json::json!(value),
                     None => answered = false,
                 }
@@ -188,6 +191,15 @@ pub fn print_day(store: &Store, date: &str) -> Result<()> {
     let tasks = crate::order::day_tasks(store, date)?;
     let open = tasks.iter().filter(|t| t.state.is_open()).count();
     println!("== {date}");
+    // plan_ritual already holds the read transaction for this display.
+    let preview=crate::engine::today_view(store,date)?;
+    let decision=&preview["brief"]["decision"];
+    if let Some(title)=decision["title"].as_str(){
+        println!("   まず  {title}  {}{}",decision["reason"].as_str().unwrap_or_default(),decision["consequence"].as_str().unwrap_or_default());
+    }
+    if let Some(days)=preview["brief"]["previous"].as_array().filter(|ds|!ds.is_empty()){
+        println!("   過去の未確定日 {} 日。仮計画は dayloop work brief で確認できます。",days.len());
+    }
     let ledger = crate::commitment::dispatch(store, "commitment_list", &serde_json::json!({}))?;
     let blocked = crate::commitment::blocked_task_ids(store)?;
     for promise in ledger["commitments"].as_array().into_iter().flatten() {
@@ -210,6 +222,7 @@ pub fn print_day(store: &Store, date: &str) -> Result<()> {
                 hhmm(d.closed_at.as_deref().unwrap_or(""))
             )
         }
+        Some(_) if preview["brief"]["plan_changed"]==true => println!("   計画の変更を確認 / 未確定 {open} 件"),
         Some(d) if d.plan_confirmed_at.is_some() => println!(
             "   計画確定 {} / 未確定 {open} 件",
             hhmm(d.plan_confirmed_at.as_deref().unwrap_or(""))
@@ -269,7 +282,8 @@ pub fn print_day(store: &Store, date: &str) -> Result<()> {
                 "     {}  {}{}{}{}",
                 short(&t.id),
                 t.title,
-                if t.state.is_open() && blocked.contains(&t.id) { format!("{} [相手待ち]", meta(t)) } else { meta(t) },
+                if !preview["brief"]["jobs"][&t.id].is_null() { format!("{} [AI依頼を確認]",meta(t)) }
+                else if t.state.is_open() && blocked.contains(&t.id) { format!("{} [相手待ち]", meta(t)) } else { meta(t) },
                 overdue,
                 reason
             );
@@ -323,9 +337,15 @@ fn carry_flow(store: &Store, ui: &Ui, t: &Task, date: &str) -> Result<bool> {
 
 /// Invariant 3: split / drop / reschedule.
 fn resolve_blocked(store: &Store, ui: &Ui, t: &Task, to: &str) -> Result<bool> {
-    let q = Question::carry_blocked(t);
-    let labels = option_labels(&q);
-    match ui.choose(&q.question, &labels) {
+    let chosen=if crate::work::jobs::active(store)?.contains_key(&t.id) {
+        // Only a deadline change can carry an active delegation past its limit.
+        let q=Question::job_pending(t);
+        if ui.choose(&q.question,&option_labels(&q))==Some(1) { Some(2) } else { None }
+    } else {
+        let q = Question::carry_blocked(t);
+        ui.choose(&q.question, &option_labels(&q))
+    };
+    match chosen {
         Some(0) => {
             let mut titles = Vec::new();
             loop {
@@ -449,7 +469,19 @@ pub fn close_ritual(store: &Store, ui: &Ui, date: &str) -> Result<Outcome> {
     println!("== {date} のクローズ: 未確定 {} 件", open.len());
     commitment_ritual(store, ui, date)?;
     let links = crate::commitment::blockers(store)?;
+    let jobs = crate::work::jobs::active(store)?;
     for t in open {
+        if jobs.contains_key(&t.id) {
+            if t.carried_count >= MAX_CARRY {
+                resolve_blocked(store,ui,&t,&next_workday(date)?)?;
+            } else {
+                let q=Question::job_pending(&t);
+                if ui.choose(&q.question,&option_labels(&q))==Some(1) {
+                    carry_flow(store,ui,&t,date)?;
+                }
+            }
+            continue;
+        }
         let q = Question::close_or_wait(&t, links.get(&t.id));
         let labels = option_labels(&q);
         if let Some(waiting) = links.get(&t.id) {
@@ -629,14 +661,18 @@ pub fn check_ritual(store: &Store, ui: &Ui, date: &str) -> Result<Outcome> {
     }
     let mut pending = commitment_ritual(store, ui, date)?;
     crate::capacity::plan(store,date)?.describe(store,false)?;
-    let blocked = crate::commitment::blocked_task_ids(store)?;
+    let checks=store.read_snapshot(||crate::work::brief::checks(store,date))?;
     for t in untouched {
-        if blocked.contains(&t.id) { continue; }
-        let q = Question::check_task(t);
+        if checks[&t.id]["answered"]!=false { continue; }
+        let q = Question::check_task(t,&checks[&t.id]["revision"]);
         let labels = option_labels(&q);
         match ui.choose(&q.question, &labels) {
             None => pending += 1,
-            Some(0) => {}
+            Some(0) => {
+                let mut args=q.options[0].args.clone();
+                args["confirmed"]=serde_json::json!(true);
+                crate::work::dispatch(store,"work_check",&args)?;
+            }
             Some(1) => {
                 store.transition(&t.id, State::InProgress, None, None)?;
                 println!("  -> 進行中");

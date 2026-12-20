@@ -1,10 +1,11 @@
 //! Durable, human-confirmed promises. Source events and decisions are append-only;
 //! daily task state is never changed here.
 use crate::store::Store;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, FixedOffset, SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS commitments(
@@ -70,7 +71,7 @@ fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true)
 }
 pub fn day_cutoff(date: &str) -> Result<String> {
-    day_cutoff_at(date, Utc::now())
+    day_cutoff_at(date, crate::demo::planning_instant()?)
 }
 
 /// Past JST days include their final nanosecond; today and future views use
@@ -154,13 +155,25 @@ fn task_ids(conn: &Connection, v: &Value, key: &str) -> Result<Value> {
     }
     Ok(json!(roots))
 }
-fn descendants(conn: &Connection, roots: &Value) -> Result<Vec<String>> {
+pub(crate) fn descendants(conn: &Connection, roots: &Value) -> Result<Vec<String>> {
+    linked_tasks(conn, roots, false)
+}
+
+fn linked_tasks(conn: &Connection, roots: &Value, active_only: bool) -> Result<Vec<String>> {
     let mut ids = Vec::new();
+    let mut st = conn.prepare(
+        "WITH RECURSIVE linked(id) AS (
+            SELECT id FROM tasks WHERE id=?1
+            UNION SELECT tasks.id FROM tasks JOIN linked ON tasks.carried_from=linked.id
+         )
+         SELECT t.id FROM tasks t JOIN linked ON t.id=linked.id
+         WHERE NOT ?2 OR t.state IN ('backlog','planned','in_progress') ORDER BY t.id",
+    )?;
     for root in roots.as_array().context("corrupt task links")? {
-        let mut st=conn.prepare("WITH RECURSIVE linked(id) AS (SELECT id FROM tasks WHERE id=?1 UNION SELECT tasks.id FROM tasks JOIN linked ON tasks.carried_from=linked.id) SELECT id FROM linked ORDER BY id")?;
-        for id in st.query_map([root.as_str().context("corrupt task ID")?], |r| {
-            r.get::<_, String>(0)
-        })? {
+        for id in st.query_map(
+            params![root.as_str().context("corrupt task ID")?, active_only],
+            |r| r.get::<_, String>(0),
+        )? {
             let id = id?;
             if !ids.contains(&id) {
                 ids.push(id);
@@ -169,9 +182,180 @@ fn descendants(conn: &Connection, roots: &Value) -> Result<Vec<String>> {
     }
     Ok(ids)
 }
+fn items(v: &Value) -> &[Value] {
+    v["requirements"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+pub(crate) fn missing_names(v: &Value) -> Vec<&str> {
+    items(v)
+        .iter()
+        .filter(|item| item["received_at"].is_null())
+        .filter_map(|item| item["name"].as_str())
+        .collect()
+}
+
+/// The original links remain available for history and learning protection.
+/// Only missing information stops work. A descendant can require several
+/// items, but a second link through its parent must not duplicate the wait.
+fn active_waits(conn: &Connection, v: &Value) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    let mut waits = BTreeMap::<String, BTreeSet<String>>::new();
+    if v["status"] != "waiting" {
+        return Ok(waits);
+    }
+    if items(v).is_empty() {
+        for id in linked_tasks(conn, &v["blocked_task_roots"], true)? {
+            waits.entry(id).or_default();
+        }
+    } else {
+        for item in items(v).iter().filter(|r| r["received_at"].is_null()) {
+            let name = required(item, "name")?;
+            for id in linked_tasks(conn, &item["task_ids"], true)? {
+                waits.entry(id).or_default().insert(name.into());
+            }
+        }
+    }
+    Ok(waits)
+}
+
+/// Accept definitions only. Timestamps and receipt evidence are assigned
+/// exclusively by a confirmed reply, never by an import or a link edit.
+fn define_items(conn: &Connection, before: &Value, args: &Value, editing: bool) -> Result<Value> {
+    let input = args["requirements"]
+        .as_array()
+        .context("必要情報は配列で指定してください")?;
+    ensure!(input.len() <= 64, "必要情報は64項目以内で指定してください");
+    let received: Vec<_> = items(before)
+        .iter()
+        .filter(|r| !r["received_at"].is_null())
+        .collect();
+    let mut definitions = Vec::new();
+    let mut names = BTreeSet::new();
+    for entry in input {
+        strict(entry, &["name", "task_ids"])?;
+        let name = required(entry, "name")?.trim();
+        ensure!(
+            name.chars().count() <= 120,
+            "必要情報の項目名は120文字以内で指定してください"
+        );
+        ensure!(names.insert(name), "同じ項目名が重複しています");
+        ensure!(
+            entry.get("task_ids").is_some(),
+            "項目ごとに必要な仕事の一覧を指定してください"
+        );
+        let ids = task_ids(conn, entry, "task_ids")?;
+        if let Some(old) = received.iter().find(|r| r["name"] == name) {
+            ensure!(old["task_ids"] == ids, "受領済みの項目は変更できません");
+            continue;
+        }
+        definitions.push(json!({"name":name,"task_ids":ids,"received_at":null,"evidence":null}));
+    }
+    ensure!(
+        !definitions.is_empty(),
+        "未回答の項目を残してください。依頼が不要になった場合は取消を選んでください"
+    );
+    definitions.extend(received.into_iter().cloned());
+    ensure!(
+        definitions.len() <= 64,
+        "受領済みを含め64項目以内で指定してください"
+    );
+    let roots: BTreeSet<_> = definitions
+        .iter()
+        .flat_map(|r| r["task_ids"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .collect();
+    if !editing {
+        for id in before["blocked_task_roots"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            ensure!(
+                roots.contains(id.as_str().context("invalid task id")?),
+                "待ち対象の仕事を必要情報のいずれかに関連付けてください"
+            );
+        }
+    }
+    let mut after = before.clone();
+    after["blocked_task_roots"] = json!(roots);
+    after["requirements"] = Value::Array(definitions);
+    if editing && args["confirm_release"] != true {
+        let new_missing = missing_names(&after);
+        let removed = missing_names(before)
+            .iter()
+            .any(|name| !new_missing.contains(name));
+        let new = active_waits(conn, &after)?;
+        let unblocked = active_waits(conn, before)?.iter().any(|(id, names)| {
+            new.get(id)
+                .is_none_or(|remaining| !names.is_subset(remaining))
+        });
+        ensure!(
+            !removed && !unblocked,
+            "未回答項目や待ち対象の解除には本人の追加確認が必要です"
+        );
+    }
+    Ok(after)
+}
+
+fn receive_items(after: &mut Value, args: &Value, update: &Value, update_id: &str) -> Result<()> {
+    let selected = match args.get("received_items") {
+        None | Some(Value::Null) => &[][..],
+        Some(v) => v
+            .as_array()
+            .context("受領した項目は一覧で選択してください")?
+            .as_slice(),
+    };
+    if items(after).is_empty() {
+        ensure!(selected.is_empty(), "項目別に管理していない依頼です");
+        after["status"] = json!("replied");
+        return Ok(());
+    }
+    ensure!(
+        !selected.is_empty(),
+        "本人が受領を確認した項目を選択してください"
+    );
+    let rows = after["requirements"]
+        .as_array_mut()
+        .context("必要情報が読み取れません")?;
+    for name in selected {
+        let name = name.as_str().context("項目名を指定してください")?;
+        let row = rows
+            .iter_mut()
+            .find(|r| r["name"] == name)
+            .context("この依頼にはない項目です。再表示してください")?;
+        ensure!(
+            row["received_at"].is_null(),
+            "受領済みの項目が含まれています"
+        );
+        row["received_at"] = update["occurred_at"].clone();
+        row["evidence"] = update["evidence"].clone();
+        row["update_id"] = json!(update_id);
+        row["confirmed_at"] = json!(now());
+    }
+    if missing_names(after).is_empty() {
+        after["status"] = json!("replied");
+    }
+    Ok(())
+}
+
 fn presented(conn: &Connection, mut v: Value) -> Result<Value> {
-    v["related_task_ids"] = json!(descendants(conn, &v["related_task_roots"])?);
-    v["blocked_task_ids"] = json!(descendants(conn, &v["blocked_task_roots"])?);
+    let mut related = descendants(conn, &v["related_task_roots"])?;
+    if !items(&v).is_empty() {
+        for id in descendants(conn, &v["blocked_task_roots"])? {
+            if !related.contains(&id) {
+                related.push(id);
+            }
+        }
+    }
+    v["related_task_ids"] = json!(related);
+    v["blocked_task_ids"] = json!(active_waits(conn, &v)?.into_keys().collect::<Vec<_>>());
+    v["missing_items"] = if v["status"] == "waiting" {
+        json!(missing_names(&v))
+    } else {
+        json!([])
+    };
     Ok(v)
 }
 /// The same active links drive the UI and the guard inside task transactions.
@@ -180,9 +364,10 @@ pub fn blockers(store: &Store) -> Result<std::collections::BTreeMap<String, Vec<
     let conn = store.connection();
     for v in all(conn)? {
         if v["status"] == "waiting" {
-            for id in descendants(conn, &v["blocked_task_roots"])? {
+            for (id, missing) in active_waits(conn, &v)? {
                 out.entry(id).or_default().push(json!({
                     "id": v["id"], "revision": v["revision"], "next_check": v["next_check"],
+                    "reply_due":v["reply_due"],"missing_items":missing,
                     "counterparty": v["counterparty"], "request": v["request"]
                 }));
             }
@@ -199,8 +384,20 @@ pub fn wait_summary(links: &[Value]) -> String {
     links
         .iter()
         .map(|link| {
+            let names = link["missing_items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join("・");
+            let missing = if names.is_empty() {
+                String::new()
+            } else {
+                format!("（未回答 {names}）")
+            };
             format!(
-                "{} / {} / 次回確認 {}",
+                "{} / {}{missing} / 次回確認 {}",
                 link["counterparty"].as_str().unwrap_or_default(),
                 link["request"].as_str().unwrap_or_default(),
                 crate::util::local_datetime(link["next_check"].as_str().unwrap_or_default())
@@ -212,7 +409,7 @@ pub fn wait_summary(links: &[Value]) -> String {
 /// Human promise decisions cannot be replayed from a task's learned daily graph.
 pub fn protected_task_ids(store: &Store) -> Result<Vec<String>> {
     let conn = store.connection();
-    let mut out = Vec::new();
+    let mut out = crate::work::protected(store)?;
     for v in all(conn)? {
         if !["waiting", "replied"].contains(&v["status"].as_str().unwrap_or("")) {
             continue;
@@ -230,13 +427,16 @@ pub fn protected_task_ids(store: &Store) -> Result<Vec<String>> {
 fn create(conn: &Connection, args: &Value) -> Result<Value> {
     let next = timestamp(required(args, "next_check")?)?;
     let reply = optional(args, "reply_due")?.map(timestamp).transpose()?;
-    Ok(
-        json!({"id":uid(),"revision":1,"status":"waiting","request":required(args,"request")?,
+    let v = json!({"id":uid(),"revision":1,"status":"waiting","request":required(args,"request")?,
         "counterparty":required(args,"counterparty")?,"reply_due":reply,"next_check":next,
         "source":required(args,"source")?,"source_ref":optional(args,"source_ref")?,"evidence":required(args,"evidence")?,
         "related_task_roots":task_ids(conn,args,"related_task_ids")?,"blocked_task_roots":task_ids(conn,args,"blocked_task_ids")?,
-        "last_source_at":null,"created_at":now(),"updated_at":now(),"reply":null}),
-    )
+        "last_source_at":null,"created_at":now(),"updated_at":now(),"reply":null});
+    if args.get("requirements").is_some() && args["requirements"] != json!([]) {
+        define_items(conn, &v, args, false)
+    } else {
+        Ok(v)
+    }
 }
 fn persist(
     conn: &Connection,
@@ -247,6 +447,11 @@ fn persist(
     evidence: &str,
 ) -> Result<()> {
     if after["status"] == "waiting" {
+        if let Some(id) = crate::work::timing::running_id(conn)? {
+            if active_waits(conn, after)?.contains_key(&id) {
+                crate::work::timing::stop(conn, &id, "wait")?;
+            }
+        }
         for id in after["blocked_task_roots"].as_array().into_iter().flatten() {
             if before
                 .and_then(|b| b["blocked_task_roots"].as_array())
@@ -439,6 +644,7 @@ fn apply(conn: &Connection, args: &Value) -> Result<Value> {
             "confirmed",
             "action",
             "evidence",
+            "received_items",
         ],
     )?;
     confirmed(args)?;
@@ -465,6 +671,9 @@ fn apply(conn: &Connection, args: &Value) -> Result<Value> {
     let action = optional(args, "action")?.unwrap_or("apply");
     if !["apply", "reject"].contains(&action) {
         bail!("action must be apply or reject");
+    }
+    if args.get("received_items").is_some() && (kind != "reply" || action != "apply") {
+        bail!("受領項目は返答を適用する場合だけ指定できます");
     }
     let stored_target = optional(&update, "commitment_id")?;
     let chosen = optional(args, "commitment_id")?;
@@ -520,9 +729,22 @@ fn apply(conn: &Connection, args: &Value) -> Result<Value> {
         if before["status"] == "settled" || before["status"] == "cancelled" {
             bail!("terminal commitment cannot be changed; register a new promise");
         }
+        let occurred = required(&update, "occurred_at")?;
+        let older_item = kind=="reply" && before["last_update"]["kind"]=="reply"
+            && !missing_names(&before).is_empty() && update.get("next_check").is_none()
+            && occurred > required(&before,"created_at")?
+            && before["last_non_reply_at"].as_str().is_none_or(|at| occurred>at)
+            && before["last_source_at"].as_str().is_some_and(|last|occurred<=last);
         if let Some(last) = before["last_source_at"].as_str() {
-            if required(&update, "occurred_at")? <= last {
+            if occurred <= last && !older_item {
                 bail!("old or equal-time conflicting source update cannot overwrite current state");
+            }
+        }
+        if update.get("reply_due").is_some() {
+            if let Some(local) = before["reply_due_guard_at"].as_str() {
+                if required(&update, "occurred_at")? <= local {
+                    bail!("古い通知で確認済みの返答期限を上書きできません");
+                }
             }
         }
         if update.get("next_check").is_some() {
@@ -536,6 +758,9 @@ fn apply(conn: &Connection, args: &Value) -> Result<Value> {
         }
         match kind {
             "additional_info" => {
+                if !items(&before).is_empty() && update.get("blocked_task_ids").is_some() {
+                    bail!("項目ごとの待ち対象は本人が「必要な情報」で変更してください");
+                }
                 for key in ["request", "counterparty", "source_ref"] {
                     if let Some(value) = optional(&update, key)? {
                         after[key] = json!(value);
@@ -563,20 +788,30 @@ fn apply(conn: &Connection, args: &Value) -> Result<Value> {
                 after["next_check"] = Value::Null;
             }
             "reply" => {
-                after["status"] = json!("replied");
+                if !items(&before).is_empty() && before["last_update"]["kind"]!="reply" {
+                    after["last_non_reply_at"]=before["last_source_at"].clone();
+                }
+                receive_items(&mut after, args, &update, id)?;
                 after["reply"] = json!({"content":update.get("request").filter(|v|v.is_string()).unwrap_or(&update["evidence"]),"evidence":update["evidence"],"source":update["source"],"source_ref":update["source_ref"],"received_at":update["occurred_at"]});
+                if !items(&after).is_empty() {
+                    after["reply"]["received_items"] = args["received_items"].clone();
+                }
                 if let Some(next) = update.get("next_check") {
                     after["next_check"] = next.clone();
-                } else if before["next_check_guard_at"].as_str().is_none_or(|local| {
-                    required(&update, "occurred_at").is_ok_and(|occurred| occurred > local)
-                }) {
+                } else if after["status"] == "replied"
+                    && before["next_check_guard_at"].as_str().is_none_or(|local| {
+                        required(&update, "occurred_at").is_ok_and(|occurred| occurred > local)
+                    })
+                {
                     after["next_check"] = json!(now());
                 }
             }
             _ => bail!("unsupported update kind"),
         }
-        after["last_source_at"] = update["occurred_at"].clone();
-        after["last_update"] = update.clone();
+        if !older_item {
+            after["last_source_at"] = update["occurred_at"].clone();
+            after["last_update"] = update.clone();
+        }
     }
     after["revision"] = json!(expected + 1);
     after["updated_at"] = json!(now());
@@ -607,6 +842,9 @@ fn check(conn: &Connection, args: &Value) -> Result<Value> {
             "evidence",
             "next_check",
             "next_task_id",
+            "reply_due",
+            "requirements",
+            "confirm_release",
         ],
     )?;
     confirmed(args)?;
@@ -620,24 +858,62 @@ fn check(conn: &Connection, args: &Value) -> Result<Value> {
     }
     let action = required(args, "action")?;
     let evidence = required(args, "evidence")?;
+    ensure!(args.get("reply_due").is_none() || (before["status"]=="waiting"
+        && matches!(action,"defer"|"acknowledge")), "返答期限は相手待ちの確認時だけ変更できます");
+    ensure!(
+        action == "requirements"
+            || (args.get("requirements").is_none() && args.get("confirm_release").is_none()),
+        "必要情報の編集には action=requirements を指定してください"
+    );
     let mut after = before.clone();
     match action {
+        "requirements" => {
+            ensure!(
+                before["status"] == "waiting",
+                "返答待ちの間だけ項目を編集できます"
+            );
+            ensure!(
+                args.get("next_check").is_none(),
+                "確認日時の変更は別に記録してください"
+            );
+            after = define_items(conn, &before, args, true)?;
+        }
+        "cancel" => {
+            ensure!(
+                before["status"] == "waiting",
+                "返答待ちの依頼だけ取り消せます"
+            );
+            ensure!(
+                args.get("next_check").is_none(),
+                "取消時には次の確認日時を設定できません"
+            );
+            after["status"] = json!("cancelled");
+            after["next_check"] = Value::Null;
+        }
         "defer" | "acknowledge" => {
             let at = timestamp(required(args, "next_check")?)?;
-            if at <= now() {
+            if at <= crate::demo::planning_instant()?.to_rfc3339_opts(SecondsFormat::Nanos, true) {
                 bail!("next_check must be in the future");
             }
             after["next_check"] = json!(at);
             after["next_check_guard_at"] = json!(now());
+            if args.get("reply_due").is_some() {
+                after["reply_due"] = json!(optional(args,"reply_due")?.map(timestamp).transpose()?);
+                after["reply_due_guard_at"] = json!(now());
+            }
         }
         "settle" => {
+            ensure!(
+                missing_names(&before).is_empty(),
+                "未回答の項目があります。不要になった場合は根拠を付けて依頼を取り消してください"
+            );
             if args.get("next_check").is_some() {
                 bail!("settlement cannot schedule another confirmation");
             }
             after["status"] = json!("settled");
             after["next_check"] = Value::Null;
         }
-        _ => bail!("action must be defer, acknowledge, or settle"),
+        _ => bail!("action must be defer, acknowledge, settle, requirements or cancel"),
     }
     if let Some(id) = optional(args, "next_task_id")? {
         if before["status"] != "replied" {
@@ -796,6 +1072,7 @@ pub fn dispatch(store: &Store, name: &str, args: &Value) -> Result<Value> {
                         "evidence",
                         "related_task_ids",
                         "blocked_task_ids",
+                        "requirements",
                     ],
                 )?;
                 let after = create(conn, args)?;
@@ -849,6 +1126,9 @@ pub fn due_questions(store: &Store, at: &str) -> Result<Vec<Value>> {
             reject_needs = vec!["confirmed"];
         }
         reject_needs.push("evidence");
+        if update["kind"] == "reply" && current.as_ref().is_some_and(|c| !items(c).is_empty()) {
+            needs.push("received_items");
+        }
         questions.push(json!({"kind":"commitment_update","update":update,"target_id":update["id"],"title":current.as_ref().map(|c|c["request"].clone()).unwrap_or_else(||update.get("request").cloned().unwrap_or(json!("依頼への変更"))),
             "question":format!("{} の {} を確認してください。依頼元: {} / 現在: {} / 変更案: {} / 対応候補(自動統合なし): {}",update["source"],update["kind"],update["source_ref"],current.as_ref().unwrap_or(&Value::Null),update,if target.is_none()&&!new{json!(all(conn)?.into_iter().filter(|v|v["status"]=="waiting"||v["status"]=="replied").map(|v|json!({"id":v["id"],"revision":v["revision"],"request":v["request"],"source_ref":v["source_ref"]})).collect::<Vec<_>>())}else{json!([])}),"default":0,
             "options":[{"label":"後で確認する","tool":null,"args":{},"needs":[]},{"label":"変更を確認して適用","tool":"commitment_apply","args":args,"needs":needs},{"label":"適用せず記録","tool":"commitment_apply","args":reject,"needs":reject_needs}]}));
@@ -863,10 +1143,23 @@ pub fn due_questions(store: &Store, at: &str) -> Result<Vec<Value>> {
         let args = json!({"op_id":uid(),"commitment_id":v["id"],"expected_revision":v["revision"],"action":"defer"});
         let mut settle = args.clone();
         settle["op_id"] = json!(uid());
-        settle["action"] = json!("settle");
+        let missing = missing_names(&v);
+        let label = if missing.is_empty() {
+            settle["action"] = json!("settle");
+            "根拠を確認して決着"
+        } else {
+            settle["action"] = json!("cancel");
+            "未回答を残して依頼を取り消す"
+        };
+        let reminder = if missing.is_empty() {
+            String::new()
+        } else {
+            format!(" / 未回答 {}", missing.join("・"))
+        };
         questions.push(json!({"kind":"commitment_check","target_id":v["id"],"title":v["request"],"default":0,
-            "question":format!("{}: {} / 状態 {} / 確認 {} / 依頼元 {} {} / 根拠 {} / 最新の変更と根拠 {} / 返答 {}",v["counterparty"],v["request"],v["status"],v["next_check"],v["source"],v["source_ref"],v["evidence"],v["last_update"],v["reply"]),
-            "options":[{"label":"後で確認する","tool":null,"args":{},"needs":[]},{"label":"確認して次の日時を指定","tool":"commitment_check","args":args,"needs":["confirmed","evidence","next_check"]},{"label":"根拠を確認して決着","tool":"commitment_check","args":settle,"needs":["confirmed","evidence"]}]}));
+            "missing_items":missing,
+            "question":format!("{}: {} / 状態 {}{reminder} / 確認 {} / 依頼元 {} {} / 根拠 {} / 最新の変更と根拠 {} / 返答 {}",v["counterparty"],v["request"],v["status"],v["next_check"],v["source"],v["source_ref"],v["evidence"],v["last_update"],v["reply"]),
+            "options":[{"label":"後で確認する","tool":null,"args":{},"needs":[]},{"label":"確認して次の日時を指定","tool":"commitment_check","args":args,"needs":["confirmed","evidence","next_check"]},{"label":label,"tool":"commitment_check","args":settle,"needs":["confirmed","evidence"]}]}));
     }
     Ok(questions)
 }

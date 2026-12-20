@@ -39,3 +39,4 @@ pub mod tools;
 pub mod util;
 pub mod commitment;
 pub mod weekly;
+pub mod work;

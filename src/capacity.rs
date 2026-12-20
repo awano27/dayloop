@@ -1,9 +1,9 @@
 //! A local, read-only feasibility check. Preserve priority order while fitting
 //! whole tasks into actual free intervals. No estimated time is silently split.
+use crate::work::schedule::Deadline;
 use crate::{
-    commitment, config,
+    config,
     model::{Event, Task},
-    order,
     store::Store,
     util,
 };
@@ -11,7 +11,7 @@ use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use serde::Serialize;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Slot {
     pub id: String,
     pub title: String,
@@ -19,7 +19,7 @@ pub struct Slot {
     pub end: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Plan {
     pub date: String,
     pub start: String,
@@ -31,22 +31,33 @@ pub struct Plan {
     pub shortage_min: i64,
     pub waiting_count: usize,
     pub unestimated: Vec<String>,
+    pub unscheduled_due: Vec<String>,
     pub overflow: Vec<String>,
     pub slots: Vec<Slot>,
     pub invalid_events: usize,
+    pub calendar_status: String,
+    pub reservations: Vec<Slot>,
+    pub deadlines: Vec<Deadline>,
+    pub reserved_min: i64,
+    pub unavailable: Vec<String>,
+    pub booking_alerts: Vec<String>,
+    pub uncertain: Vec<String>,
+    pub booked_ids: Vec<String>,
+    pub booking_holds: Vec<Slot>,
+    pub dependency_notes: std::collections::BTreeMap<String,String>,
 }
 
-fn minute(t: NaiveTime) -> i64 {
+pub(crate) fn minute(t: NaiveTime) -> i64 {
     i64::from(t.hour() * 60 + t.minute())
 }
-fn clock(m: i64) -> String {
+pub(crate) fn clock(m: i64) -> String {
     format!("{:02}:{:02}", m / 60, m % 60)
 }
-fn ceil_min(t: NaiveTime) -> i64 {
+pub(crate) fn ceil_min(t: NaiveTime) -> i64 {
     minute(t) + i64::from(t.second() != 0 || t.nanosecond() != 0)
 }
 
-fn boundary(day: NaiveDate, time: &str, end: bool) -> Option<i64> {
+pub(crate) fn boundary(day: NaiveDate, time: &str, end: bool) -> Option<i64> {
     let dt = if let Ok(instant) = DateTime::parse_from_rfc3339(time) {
         instant.with_timezone(&Local).naive_local()
     } else if let Ok(time) = NaiveTime::parse_from_str(time, "%H:%M") {
@@ -65,27 +76,18 @@ fn boundary(day: NaiveDate, time: &str, end: bool) -> Option<i64> {
 }
 
 pub fn plan(store: &Store, date: &str) -> Result<Plan> {
-    let tasks = order::day_tasks(store, date)?;
-    let events = store.events_for_day(date)?;
-    let blocked = commitment::blocked_task_ids(store)?;
-    calculate(
-        date,
-        &tasks,
-        &events,
-        &blocked,
-        Local::now().naive_local(),
-        &config::load().schedule,
-    )
+    crate::work::schedule::load(store, date, crate::demo::planning_now())?.plan()
 }
 
-pub fn calculate(
+pub(crate) type Gaps = Vec<(i64, i64)>;
+
+pub(crate) fn window(
     date: &str,
-    tasks: &[Task],
     events: &[Event],
-    blocked: &[String],
     now: NaiveDateTime,
     schedule: &config::Schedule,
-) -> Result<Plan> {
+    status: &str,
+) -> Result<(Plan, Gaps)> {
     let day = util::parse_date(date)?;
     let clock_min = |s: &str| {
         NaiveTime::parse_from_str(s, "%H:%M")
@@ -95,7 +97,7 @@ pub fn calculate(
     let begin = clock_min(&schedule.work_start)?;
     let end = clock_min(&schedule.close)?;
     ensure!(begin < end, "勤務開始は終業より前の時刻にしてください");
-    let start = if day < now.date() {
+    let start = if day < now.date() || status == "off" {
         end
     } else if day == now.date() {
         ceil_min(now.time()).clamp(begin, end)
@@ -129,7 +131,7 @@ pub fn calculate(
     }
     let free_min = gaps.iter().map(|(a, b)| b - a).sum::<i64>();
     let largest_gap_min = gaps.iter().map(|(a, b)| b - a).max().unwrap_or(0);
-    let mut result = Plan {
+    let result = Plan {
         date: date.into(),
         start: clock(start),
         end: clock(end),
@@ -140,10 +142,33 @@ pub fn calculate(
         shortage_min: 0,
         waiting_count: 0,
         unestimated: vec![],
+        unscheduled_due: vec![],
         overflow: vec![],
         slots: vec![],
         invalid_events: invalid,
+        calendar_status: status.into(),
+        reservations: vec![],
+        deadlines: vec![],
+        reserved_min: 0,
+        unavailable: vec![],
+        booking_alerts: vec![],
+        uncertain: vec![],
+        booked_ids: vec![],
+        booking_holds: vec![],
+        dependency_notes: Default::default(),
     };
+    Ok((result, gaps))
+}
+
+pub fn calculate(
+    date: &str,
+    tasks: &[Task],
+    events: &[Event],
+    blocked: &[String],
+    now: NaiveDateTime,
+    schedule: &config::Schedule,
+) -> Result<Plan> {
+    let (mut result, mut gaps) = window(date, events, now, schedule, "complete")?;
     for task in tasks.iter().filter(|t| t.state.is_open()) {
         if blocked.contains(&task.id) {
             result.waiting_count += 1;
@@ -166,7 +191,7 @@ pub fn calculate(
             result.overflow.push(task.id.clone());
         }
     }
-    result.shortage_min = (result.estimated_min - free_min).max(0);
+    result.shortage_min = (result.estimated_min - result.free_min).max(0);
     result.slots.sort_by(|a, b| a.start.cmp(&b.start));
     Ok(result)
 }
@@ -174,12 +199,26 @@ pub fn calculate(
 impl Plan {
     pub fn first<'a>(&self, tasks: &'a [Task], blocked: &[String]) -> Option<&'a Task> {
         self.slots
-            .first()
-            .and_then(|s| tasks.iter().find(|t| t.id == s.id))
+            .iter()
+            .take_while(|s| !self.unavailable.contains(&s.id)
+                && self.reservations.first().is_none_or(|held| s.start < held.start))
+            .find_map(|s| {
+                tasks.iter().find(|t| {
+                    t.id == s.id && !blocked.contains(&t.id) && !self.unavailable.contains(&t.id)
+                })
+            })
             .or_else(|| {
-                tasks
-                    .iter()
-                    .find(|t| t.state.is_open() && !blocked.contains(&t.id))
+                if self.reserved_min > 0
+                    || !self.booked_ids.is_empty()
+                    || self.calendar_status == "off"
+                {
+                    return None;
+                }
+                tasks.iter().find(|t| {
+                    t.state.is_open()
+                        && !blocked.contains(&t.id)
+                        && !self.unavailable.contains(&t.id)
+                })
             })
     }
 
@@ -199,6 +238,25 @@ impl Plan {
                 "  !! 時刻が不明な予定 {}件を除外しています",
                 self.invalid_events
             );
+        }
+        if !matches!(
+            self.calendar_status.as_str(),
+            "complete" | "confirmed" | "off"
+        ) {
+            println!("  予定の確認が必要です。表示は取得済みの範囲での参考値です。");
+        }
+        for d in &self.deadlines {
+            println!(
+                "  {} に {}  提出見込み {}  最終受領 {}  {}",
+                d.recipient,
+                d.artifact,
+                d.finish.as_deref().unwrap_or("未判定"),
+                d.latest.as_deref().unwrap_or("未判定"),
+                d.notes.join("、")
+            );
+        }
+        for s in &self.reservations {
+            println!("  {}〜{}  仮確保  {}", s.start, s.end, s.title);
         }
         if self.shortage_min > 0 {
             println!("  !! 見積分だけで {}分不足しています", self.shortage_min);

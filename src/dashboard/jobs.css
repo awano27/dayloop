@@ -1,0 +1,46 @@
+#jobs { grid-template-columns:minmax(0,1fr) }
+.job-card { scroll-margin-top:18px }
+.job-card:focus-visible { outline:3px solid #ed934a; outline-offset:3px }
+.job-card .title { flex:1 1 200px; min-width:0 }
+.job-card h3 { font-size:18px }
+.job-card:is([data-state=received],[data-state=review]) { border-left:4px solid var(--green) }
+.job-card .job-actions { margin-top:14px; gap:8px 14px }
+.job-actions .danger { color:var(--red); margin-left:auto }
+.job-share,.job-result,.job-feedback,.job-transfer {
+  padding:13px 16px;
+  margin-block:12px;
+  border-radius:10px;
+  background:var(--bg);
+  min-width:0;
+}
+.job-transfer { background:var(--pale) }
+.job-transfer p { font-size:14px }
+.job-ticket { user-select:all; font-size:15px; overflow-wrap:anywhere }
+.job-share { display:grid; grid-template-columns:max-content minmax(0,1fr); gap:8px 20px }
+.job-share strong,.job-result strong,.job-feedback strong { color:var(--green); font-size:14px }
+.job-feedback { background:var(--cream) }
+.job-feedback strong { color:var(--orange) }
+.job-text { white-space:pre-wrap; overflow-wrap:anywhere; unicode-bidi:plaintext }
+.job-output { max-height:42dvh; padding:3px 0; overflow:auto }
+.job-output:focus-visible { outline:3px solid #ed934a; outline-offset:3px }
+.job-history { border-top:1px solid var(--line); padding-top:12px; font-size:14px }
+.job-history>small,#jobs-reload small { display:block }
+.job-history ol { margin:12px 0; padding:0; list-style:none }
+.job-history li { border-left:2px solid var(--line); padding:0 0 12px 16px }
+.job-history li:last-child { padding-bottom:0 }
+.job-history li details { margin-top:5px }
+#jobs-archive { margin:0 }
+#jobs-archive .job-card { margin-top:12px }
+dialog:has(#jobs-preview),dialog:has(.job-output) { width:min(700px,94vw) }
+@media(max-width:920px) {
+  .job-card { scroll-margin-top:90px }
+}
+@media(max-width:730px) {
+  .job-card { scroll-margin-top:130px }
+}
+@media(max-width:560px) {
+  .job-share { grid-template-columns:minmax(0,1fr); gap:3px }
+  .job-share strong:nth-of-type(2) { margin-top:8px }
+  .job-actions .danger { margin-left:0 }
+  .job-share,.job-feedback,.job-transfer,.job-result { padding:12px }
+}

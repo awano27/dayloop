@@ -48,6 +48,9 @@ enum Cmd {
     Reply {
         id: String,
         evidence: String,
+        /// 今回受け取った項目名。複数なら --item を繰り返す
+        #[arg(long = "item")]
+        items: Vec<String>,
         #[arg(long)]
         confirm: bool,
     },
@@ -132,6 +135,14 @@ enum Cmd {
         #[arg(long, conflicts_with = "file")]
         json: Option<String>,
         /// UTF-8 JSONファイル
+        #[arg(long, conflicts_with = "json")]
+        file: Option<std::path::PathBuf>,
+    },
+    /// 提出の約束、試算など。work portfolio は参照のみ。入力は MCP と共通の JSON
+    Work {
+        action: String,
+        #[arg(long, conflicts_with = "file")]
+        json: Option<String>,
         #[arg(long, conflicts_with = "json")]
         file: Option<std::path::PathBuf>,
     },
@@ -259,7 +270,11 @@ enum Cmd {
     /// データの場所を表示
     Where,
     /// MCP サーバー（stdio）。stdout は JSON-RPC 専用
-    Mcp,
+    Mcp {
+        /// 承認済みのAI依頼だけを受ける専用クライアント用
+        #[arg(long)]
+        worker: bool,
+    },
     /// 常駐し、設定した時刻に非対話で plan / check / close / retro を実行する
     Serve {
         /// コンソールウィンドウを出さない（ログオン時向け）
@@ -505,8 +520,8 @@ fn run() -> Result<i32> {
         println!("{}", paths::data_dir().display());
         return Ok(0);
     }
-    if let Cmd::Mcp = cli.cmd {
-        mcp::run()?;
+    if let Cmd::Mcp { worker } = cli.cmd {
+        mcp::run_with_role(worker)?;
         return Ok(0);
     }
     if let Cmd::Serve { quiet } = cli.cmd {
@@ -568,6 +583,7 @@ fn run() -> Result<i32> {
         Cmd::Reply {
             id,
             evidence,
+            items,
             confirm,
         } => {
             let c = dayloop::followup::lookup(&store, &id)?;
@@ -580,13 +596,15 @@ fn run() -> Result<i32> {
             {
                 return Ok(2);
             }
-            dayloop::followup::record_reply(
-                &store,
-                &serde_json::json!({
-                    "op_id":ulid::Ulid::new().to_string(),"commitment_id":c["id"],"expected_revision":c["revision"],
-                    "confirmed":true,"evidence":evidence,"occurred_at":chrono::Utc::now().to_rfc3339()
-                }),
-            )?;
+            let mut args=serde_json::json!({
+                "op_id":ulid::Ulid::new().to_string(),"commitment_id":c["id"],"expected_revision":c["revision"],
+                "confirmed":true,"evidence":evidence,"occurred_at":chrono::Utc::now().to_rfc3339()
+            });
+            if !items.is_empty() { args["received_items"]=serde_json::json!(items); }
+            let reply=dayloop::followup::record_reply(&store, &args)?;
+            if reply["commitment"]["status"] == "waiting" {
+                println!("未回答　{}",reply["commitment"]["missing_items"]);
+            }
             println!("返答を記録しました。関連する仕事は完了していません。check で次の対応を確認してください");
             0
         }
@@ -722,6 +740,18 @@ fn run() -> Result<i32> {
             }
             0
         }
+        Cmd::Work { action, json, file } => {
+            let text = match (json, file) {
+                (Some(text), _) => text,
+                (_, Some(path)) => std::fs::read_to_string(path)?,
+                _ => "{}".to_string(),
+            };
+            let args = serde_json::from_str(text.trim_start_matches('\u{feff}'))?;
+            let name = format!("work_{}", action.replace('-', "_"));
+            let result = dayloop::tools::dispatch(&store, &name, &args);
+            println!("{}", serde_json::to_string_pretty(&result)?);
+            i32::from(result.get("error").is_some())
+        }
         Cmd::Commitment { action, json, file } => {
             let text = match (json, file) {
                 (Some(text), _) => text,
@@ -748,7 +778,7 @@ fn run() -> Result<i32> {
                 Some(t) => {
                     println!("{}  {}", t.id, t.title);
                     let plan = dayloop::capacity::plan(&store, &date)?;
-                    if let Some(slot) = plan.slots.first() {
+                    if let Some(slot) = plan.slots.iter().find(|s|s.id==t.id) {
                         println!("  作業の目安 {}〜{}", slot.start, slot.end);
                     } else if plan.overflow.contains(&t.id) {
                         println!("  残りの空き時間に収まりません。replan で調整できます");
@@ -757,6 +787,11 @@ fn run() -> Result<i32> {
                 }
                 None => {
                     let links = dayloop::commitment::blockers(&store)?;
+                    let view=dayloop::work::dispatch(&store,"work_brief",&serde_json::json!({"date":date}))?;
+                    let q=&view["brief"]["decision"];
+                    if let Some(title)=q["title"].as_str(){
+                        println!("まず {title}。{}{}",q["reason"].as_str().unwrap_or_default(),q["consequence"].as_str().unwrap_or_default());
+                    }
                     let mut open = store.open_tasks_for_day(&date)?;
                     open.extend(
                         store
@@ -764,12 +799,13 @@ fn run() -> Result<i32> {
                             .into_iter()
                             .filter(|t| links.contains_key(&t.id)),
                     );
-                    if open.is_empty() {
+                    if open.is_empty() && q.is_null() {
                         println!("{date} に未完了はありません");
-                    } else {
+                    } else if !open.is_empty() {
+                        let waiting=open.iter().filter(|t|links.contains_key(&t.id)).count();
                         println!(
-                            "現在、着手できる仕事はありません。相手待ち {} 件",
-                            open.len()
+                            "今すぐ着手できる仕事はありません。未完了 {} 件のうち相手待ち {} 件",
+                            open.len(),waiting
                         );
                         for task in open {
                             if let Some(waiting) = links.get(&task.id) {
@@ -835,12 +871,7 @@ fn run() -> Result<i32> {
             finish(o)
         }
         Cmd::Start { id, date } => {
-            let mut t = store.get_task(&id)?;
-            if t.plan_date.is_none() {
-                let d = resolve_date(date.as_deref())?;
-                t = store.schedule(&t.id, &d)?;
-            }
-            let t = store.transition(&t.id, State::InProgress, None, None)?;
+            let t = store.start(&id,date.as_deref())?;
             println!("着手: {}  {}", short(&t.id), t.title);
             export_for(&store, &t)?;
             0
@@ -1059,8 +1090,7 @@ fn run() -> Result<i32> {
                 0
             }
             IntakeCmd::Note { file } => {
-                let text = std::fs::read_to_string(&file)?;
-                let r = dayloop::intake::minutes::ingest(&store, &text)?;
+                let r = dayloop::intake::minutes::ingest_file(&store, &file)?;
                 println!(
                     "議事録: 候補 {} 件、共有 {} 件、無視 {} 件",
                     r.actions, r.info, r.ignored
@@ -1164,7 +1194,7 @@ fn run() -> Result<i32> {
         | Cmd::Demo { .. }
         | Cmd::Doctor
         | Cmd::Where
-        | Cmd::Mcp
+        | Cmd::Mcp { .. }
         | Cmd::Serve { .. }
         | Cmd::Startup(_)
         | Cmd::Config(_) => unreachable!(),

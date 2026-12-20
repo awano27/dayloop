@@ -1,0 +1,40 @@
+#insights .insight-overview, #insights .insight-signals {
+  display:grid;
+  grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));
+  align-items:start;
+  gap:18px;
+  margin-top:14px;
+}
+#insights .insight-signals {
+  grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr));
+}
+#insights :is(.insight-overview,.insight-signals)>* {
+  min-width:0;
+  overflow-wrap:anywhere;
+}
+#insights-policy {
+  background:#f2f8f3;
+  border-radius:12px;
+  padding:16px;
+}
+#insights-policy .row { margin-top:12px }
+#insights .insight-value {
+  font-size:1.55rem;
+  font-weight:650;
+  color:var(--green);
+}
+#insights>details { padding-top:13px; border-top:1px solid var(--line) }
+#insights .item p { font-size:14px; margin:4px 0 }
+#insights .item details { margin-top:5px; font-size:13px }
+#insights .item :is(.title,.row) { min-width:0 }
+#insights .item .title { flex-basis:min(100%,300px) }
+.insight-proof { display:grid; gap:5px; margin:7px 0 }
+.insight-proof>* { min-width:0; overflow-wrap:anywhere }
+#insights-reload { margin-top:10px }
+@media (max-width:530px) {
+  #insights-policy { padding:13px }
+  #insights .insight-overview { gap:12px }
+  #insights .item .row { width:100%; gap:10px }
+  #insights .item button { min-height:40px }
+  #insights .item summary { padding-block:4px }
+}

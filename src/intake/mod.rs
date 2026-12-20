@@ -113,15 +113,64 @@ pub fn ingest(
     now: DateTime<Local>,
     dry_run: bool,
 ) -> Result<SyncResult> {
-    let mails = src.mails(since)?;
     let from = now.date_naive();
     let to = from + Duration::days(1);
-    let mut cals = src.events(from, to)?;
+    // Fetch outside the write lock. An unavailable source must not turn
+    // yesterday's cached meetings into an apparently free calendar.
+    let fetch = || -> Result<_> { Ok((src.mails(since)?, src.events(from, to)?)) };
+    let (mails, mut cals) = match fetch() {
+        Ok(rows) => rows,
+        Err(error) => {
+            if !dry_run {
+                calendar_failed(store, src.name(), from)?;
+            }
+            return Err(error);
+        }
+    };
     cals.retain(|c| overlaps_days(c, from, to));
+    let save = || save_intake(store, src, cfg, now, &mails, &cals, dry_run);
+    if dry_run {
+        return save();
+    }
+    // A reply proposal, its candidate, both calendar days and their
+    // coverage have to describe the same successful batch.
+    let result = match store.write_atomic(save) {
+        Ok(result) => result,
+        Err(error) => {
+            calendar_failed(store, src.name(), from)?;
+            return Err(error);
+        }
+    };
+    for day in [from, to] {
+        markdown::export_if_open(store, &day.to_string())?;
+    }
+    let today = from.to_string();
+    crate::graph::apply_known_candidates(store, &today)?;
+    crate::jev::grow_if_configured(store, &today)?;
+    Ok(result)
+}
 
+fn calendar_failed(store: &Store, source: &str, from: NaiveDate) -> Result<()> {
+    store.write_atomic(|| {
+        for day in [from, from + Duration::days(1)] {
+            store.replace_calendar(&day.to_string(), vec![], source, "failed")?;
+        }
+        Ok(())
+    })
+}
+
+fn save_intake(
+    store: &Store,
+    src: &dyn Source,
+    cfg: &IntakeConfig,
+    now: DateTime<Local>,
+    mails: &[MailItem],
+    cals: &[CalendarItem],
+    dry_run: bool,
+) -> Result<SyncResult> {
     let mut added = 0usize;
     let mut skipped = 0usize;
-    for m in &mails {
+    for m in mails {
         if !dry_run {
             crate::followup::detect(
                 store,
@@ -156,7 +205,7 @@ pub fn ingest(
             None => skipped += 1,
         }
     }
-    for c in &cals {
+    for c in cals {
         let Some(hit) = event_prep_hit(c, now, cfg) else {
             continue;
         };
@@ -182,24 +231,21 @@ pub fn ingest(
     }
 
     if dry_run {
-        for c in &cals {
+        for c in cals {
             println!("  [event] {} {}", c.start.to_rfc3339(), c.subject);
         }
     } else {
-        for day in [from, to] {
+        let from = now.date_naive();
+        let coverage = if src.name() == "fixture" { "complete" } else { "partial" };
+        for day in [from, from + Duration::days(1)] {
             let ds = day.to_string();
             let evs = cals
                 .iter()
                 .filter(|c| overlaps_days(c, day, day))
                 .map(|c| calendar_to_event(c, src.name(), day))
                 .collect();
-            store.upsert_events(&ds, evs)?;
-            markdown::export_if_open(store, &ds)?;
+            store.replace_calendar(&ds, evs, src.name(), coverage)?;
         }
-
-        let today = now.format("%Y-%m-%d").to_string();
-        crate::graph::apply_known_candidates(store, &today)?;
-        crate::jev::grow_if_configured(store, &today)?;
     }
 
     Ok(SyncResult {
@@ -287,6 +333,7 @@ pub fn run_fixture(store: &Store, dir: &std::path::Path, cfg: &Config) -> Result
     let src = match FixtureSource::load(dir) {
         Ok(source) => source,
         Err(error) => {
+            calendar_failed(store, "fixture", Local::now().date_naive())?;
             let failed = SyncResult {
                 name: "fixture".into(),
                 ok: false,
@@ -545,51 +592,18 @@ pub fn run_inbox(store: &Store) -> Option<SyncResult> {
         if !matches!(ext, "txt" | "md" | "html" | "htm") {
             continue;
         }
-        let raw = match std::fs::read_to_string(&path) {
-            Ok(raw) => raw,
-            Err(e) => {
+        match minutes::ingest_file(store, &path) {
+            Ok(report) => {
+                result.files_processed += 1;
+                result.candidates_added += report.actions;
+                result.candidates_skipped += report.skipped;
+            }
+            Err(error) if error.is::<std::io::Error>() => {
                 result.files_failed += 1;
                 result.fail(
                     "read",
-                    &format!("file could not be read as UTF-8 ({:?})", e.kind()),
+                    &format!("file could not be read as UTF-8 ({})", safe_error_kind(&error)),
                 );
-                continue;
-            }
-        };
-        let text = if ext.starts_with("htm") {
-            strip_tags(&raw)
-        } else {
-            raw
-        };
-        let name = path
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let actions = recap::actions(&text);
-        let saved = if actions.is_empty() {
-            minutes::ingest(store, &text).map(|report| BatchCounts {
-                added: report.actions,
-                skipped: report.skipped,
-            })
-        } else {
-            let refs: Vec<String> = actions
-                .iter()
-                .map(|title| format!("minutes:{name}:{title}"))
-                .collect();
-            ingest_candidates(
-                store,
-                "meeting",
-                actions
-                    .iter()
-                    .zip(&refs)
-                    .map(|(title, reference)| (title.as_str(), reference.as_str())),
-            )
-        };
-        match saved {
-            Ok(counts) => {
-                result.files_processed += 1;
-                result.candidates_added += counts.added;
-                result.candidates_skipped += counts.skipped;
             }
             Err(error) => {
                 result.files_failed += 1;
@@ -645,16 +659,14 @@ fn run_graph(store: &Store, cfg: &Config) -> SyncResult {
                 },
             }
         }
-        Err(e) => SyncResult {
-            name: "mail".into(),
-            ok: false,
-            candidates_added: 0,
-            candidates_skipped: 0,
-            events: 0,
-            files_processed: 0,
-            files_failed: 0,
-            error: Some(e.to_string()),
-        },
+        Err(_) => {
+            let mut failed = counted("mail", 0);
+            failed.fail("fetch", "メールと予定を取得できませんでした");
+            if let Err(error) = calendar_failed(store, "graph", from) {
+                failed.fail("calendar", &safe_error_kind(&error));
+            }
+            failed
+        }
     }
 }
 

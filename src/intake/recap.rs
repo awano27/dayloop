@@ -1,54 +1,61 @@
 //! Action lines from an M365 Copilot meeting recap, in English or Japanese.
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Section {
+    Other,
+    Decision,
+    Share,
+    Actions,
+}
+
+/// Both note formats can occur in one document. A new Markdown heading,
+/// including an unknown heading, always ends the preceding section.
+pub(super) fn heading(raw: &str) -> Option<Section> {
+    let line = raw.trim();
+    let label = line
+        .trim_start_matches('#')
+        .trim()
+        .trim_end_matches([':', '：'])
+        .trim_end()
+        .to_ascii_lowercase();
+    Some(match label.as_str() {
+        "決定事項" => Section::Decision,
+        "共有事項" => Section::Share,
+        "action item" | "action items" | "follow-up" | "follow-ups" | "follow up"
+        | "follow ups" | "follow-up tasks" | "follow up tasks" | "next step" | "next steps"
+        | "アクション" | "アクションアイテム" | "アクション アイテム" | "アクション項目"
+        | "フォローアップ" | "フォローアップ タスク" | "フォローアップタスク"
+        | "次のステップ" | "宿題" => Section::Actions,
+        "discussion" | "summary" | "議題" | "要約" | "概要" => Section::Other,
+        _ if line.starts_with('#') => Section::Other,
+        _ => return None,
+    })
+}
+
+pub(super) fn action_body(line: &str) -> Option<&str> {
+    let body = line.trim_start_matches(['-', '*', '•']).trim();
+    let rest = body.trim_start_matches(|c: char| c.is_ascii_digit());
+    let body = if rest.len() < body.len() && rest.starts_with(['.', ')']) {
+        rest[1..].trim()
+    } else {
+        body
+    };
+    (!body.is_empty()).then_some(body)
+}
+
 pub fn actions(text: &str) -> Vec<String> {
-    let mut in_actions = false;
+    let mut section = Section::Other;
     let mut out = Vec::new();
-    for raw in text.lines() {
-        let line = raw.trim().trim_start_matches('#').trim();
-        if line.is_empty() {
-            continue;
+    for line in text.lines().map(str::trim) {
+        if let Some(next) = heading(line) {
+            section = next;
+        } else if section == Section::Actions {
+            if let Some(body) = action_body(line) {
+                out.push(body.to_string());
+            }
         }
-        if is_heading(line) {
-            in_actions = is_action_heading(line);
-            continue;
-        }
-        if !in_actions {
-            continue;
-        }
-        let body = line
-            .trim_start_matches(['-', '*', '•'])
-            .trim()
-            .trim_start_matches(|c: char| c.is_ascii_digit())
-            .trim_start_matches(['.', ')'])
-            .trim();
-        if body.is_empty() {
-            continue;
-        }
-        out.push(body.to_string());
     }
     out
-}
-
-fn is_heading(line: &str) -> bool {
-    let lower = line.to_lowercase();
-    is_action_heading(line)
-        || lower.starts_with("discussion")
-        || lower.starts_with("summary")
-        || line.starts_with("議題")
-        || line.starts_with("要約")
-        || line.starts_with("概要")
-}
-
-fn is_action_heading(line: &str) -> bool {
-    let lower = line.to_lowercase();
-    lower.contains("action item")
-        || lower.contains("follow-up")
-        || lower.contains("follow up")
-        || lower.contains("next step")
-        || line.contains("アクション")
-        || line.contains("フォローアップ")
-        || line.contains("次のステップ")
-        || line.contains("宿題")
 }
 
 #[cfg(test)]

@@ -23,7 +23,8 @@ pub fn list() -> Vec<Value> {
         tool("record_reply", "本人が確認した返答を記録。関連タスクは完了しない。",obj(&[
             ("commitment_id",str_id()),("op_id",schema("string","操作ID。再試行は同じ値")),
             ("expected_revision",schema("integer","表示された版番号")),("occurred_at",schema("string","返答を確認した時刻 RFC3339")),
-            ("evidence",schema("string","返答を確認した根拠")),("confirmed",schema("boolean","本人の確認"))
+            ("evidence",schema("string","返答を確認した根拠")),("confirmed",schema("boolean","本人の確認")),
+            ("received_items",json!({"type":"array","items":{"type":"string"},"description":"今回受け取った項目名だけ。項目ごとの依頼では必須"}))
         ], &["commitment_id","op_id","expected_revision","occurred_at","evidence","confirmed"])),
         tool("adjust_estimate","未確定の仕事の残り時間を変更。現在の状態と見積を照合する。",obj(&[
             ("id",str_id()),("estimate_min",schema("integer","残りの分数。1分以上")),
@@ -71,18 +72,22 @@ pub fn list() -> Vec<Value> {
         ),
     ];
     tools.extend(commitment_tools());
+    tools.extend(crate::work::specs());
     tools
 }
 
 fn commitment_tools() -> Vec<Value> {
     let text = |description: &str| schema("string", description);
+    let requirements = || json!({"type":"array","items":{"type":"object","required":["name","task_ids"],
+        "properties":{"name":{"type":"string"},"task_ids":{"type":"array","items":{"type":"string"}}}},"description":"必要な回答の項目名と回答まで待つ仕事の完全ID"});
+    let received = || json!({"type":"array","items":{"type":"string"},"description":"本人が今回確認した項目名"});
     let ids = || json!({"type":"array","items":{"type":"string"},"description":"完全なタスクID。件名では照合しない"});
     let mut tools = Vec::new();
     for (name, description, props, required) in [
         ("commitment_register", "依頼と相手待ちを台帳へ登録。日を閉じても残り、タスクは完了にしない。", vec![
             ("op_id", text("操作の一意ID。同じ内容の再実行に再利用")), ("request", text("依頼内容")), ("counterparty", text("待ち相手")),
             ("reply_due", text("返答期限 RFC3339")), ("next_check", text("次の確認日時 RFC3339")), ("source", text("情報元")),
-            ("source_ref", text("元情報の参照")), ("evidence", text("登録の根拠")), ("related_task_ids", ids()), ("blocked_task_ids", ids())
+            ("source_ref", text("元情報の参照")), ("evidence", text("登録の根拠")), ("related_task_ids", ids()), ("blocked_task_ids", ids()), ("requirements",requirements())
         ], vec!["op_id","request","counterparty","next_check","source","evidence"]),
         ("commitment_list", "未決着を含む約束と同期状況。取得失敗は返答なしを意味しない。", vec![("at",text("確認時点 RFC3339。省略時は現在"))],vec![]),
         ("commitment_ingest", "新規依頼・追加情報・期限変更・取消・返答を提案として保存。確定しない。件名だけで統合しない。",vec![
@@ -94,11 +99,13 @@ fn commitment_tools() -> Vec<Value> {
         ("commitment_apply", "本人が確認した変更だけ確定。画面提示後に版が変わったら再読込。古い変更は上書き不可。",vec![
             ("op_id",text("操作の一意ID")),("update_id",text("変更提案の完全ID")),("commitment_id",text("本人が選んだ約束の完全ID")),
             ("expected_revision",schema("integer","提示時の版番号。新規は0")),("confirmed",schema("boolean","本人の明示確認後だけtrue。無回答では送らない")),
-            ("action",json!({"type":"string","enum":["apply","reject"]})),("evidence",text("却下の根拠"))
+            ("action",json!({"type":"string","enum":["apply","reject"]})),("evidence",text("却下の根拠")),("received_items",received())
         ],vec!["op_id","update_id","expected_revision","confirmed"]),
         ("commitment_check", "本人の確認で次回確認、返答後の作業リンク、決着を記録。返答だけでタスク完了にしない。",vec![
             ("op_id",text("操作の一意ID")),("commitment_id",text("約束の完全ID")),("expected_revision",schema("integer","提示時の版番号")),
-            ("confirmed",schema("boolean","本人の明示確認後だけtrue")),("action",json!({"type":"string","enum":["defer","acknowledge","settle"]})),
+            ("confirmed",schema("boolean","本人の明示確認後だけtrue")),("action",json!({"type":"string","enum":["defer","acknowledge","settle","requirements","cancel"]})),
+            ("requirements",requirements()),("confirm_release",schema("boolean","未回答の項目や待ちの解除を本人が確認")),
+            ("reply_due",json!({"type":["string","null"],"description":"相手が約束した返答期限 RFC3339。defer で変更。null は未定に戻す"})),
             ("evidence",text("確認・決着の根拠")),("next_check",text("次の確認日時 RFC3339")),("next_task_id",text("別途本人が登録した次の自分の作業の完全ID"))
         ],vec!["op_id","commitment_id","expected_revision","confirmed","action","evidence"]),
         ("commitment_history", "変更前後・根拠・提案・判断の履歴。閉じた日のタスク履歴を書き換えない。",vec![("commitment_id",text("約束の完全ID"))],vec!["commitment_id"]),
@@ -119,9 +126,14 @@ pub fn dispatch(store: &Store, name: &str, args: &Value) -> Value {
         Ok(v) => v,
         Err(e) => {
             if let Some(cb) = e.downcast_ref::<CarryBlocked>() {
+                let question = match crate::work::jobs::active(store) {
+                    Ok(jobs) if jobs.contains_key(&cb.task.id) => engine::Question::job_pending(&cb.task),
+                    Ok(_) => engine::Question::carry_blocked(&cb.task),
+                    Err(err) => return json!({"error":err.to_string()}),
+                };
                 return json!({
                     "error": "carry_blocked",
-                    "question": engine::Question::carry_blocked(&cb.task),
+                    "question": question,
                 });
             }
             json!({ "error": e.to_string() })
@@ -130,6 +142,9 @@ pub fn dispatch(store: &Store, name: &str, args: &Value) -> Value {
 }
 
 fn call(store: &Store, name: &str, args: &Value) -> Result<Value> {
+    if name.starts_with("work_") {
+        return crate::work::dispatch(store, name, args);
+    }
     if name.starts_with("commitment_") {
         return crate::commitment::dispatch(store, name, args);
     }
@@ -198,12 +213,7 @@ fn call(store: &Store, name: &str, args: &Value) -> Result<Value> {
         }
         "start_task" => {
             let id = req_str(args, "id")?;
-            let mut t = store.get_task(&id)?;
-            if t.plan_date.is_none() {
-                let d = date_arg(args)?;
-                t = store.schedule(&t.id, &d)?;
-            }
-            let t = store.transition(&t.id, State::InProgress, None, None)?;
+            let t = store.start(&id,opt_str(args,"date").as_deref())?;
             export_task(store, &t)?;
             Ok(serde_json::to_value(t)?)
         }

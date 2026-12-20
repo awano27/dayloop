@@ -143,8 +143,17 @@ fn parse(bytes: &[u8], session: &Session) -> Result<Option<Request>, &'static st
     match (request.method, request.path) {
         (Some("GET"), Some(path)) if size == 0 => Ok(Some(match path {
             "/" => Request::Asset("text/html", include_str!("index.html")),
-            "/app.css" => Request::Asset("text/css", include_str!("app.css")),
-            "/app.js" => Request::Asset("text/javascript", include_str!("app.js")),
+            "/app.css" => Request::Asset("text/css", concat!(include_str!("app.css"),"\n",include_str!("forecast.css"),
+                "\n",include_str!("report.css"),"\n",include_str!("insights.css"),"\n",include_str!("decisions.css"),
+                "\n",include_str!("jobs.css"))),
+            "/app.js" => Request::Asset("text/javascript", concat!(
+                include_str!("app.js"), "\n", include_str!("deliveries.js"), "\n",
+                include_str!("requirements.js"), "\n", include_str!("calendar.js"), "\n",
+                include_str!("impact.js"), "\n", include_str!("brief.js"), "\n",
+                include_str!("resume.js"), "\n", include_str!("forecast.js"), "\n", include_str!("report.js"),
+                "\n",include_str!("insights.js"), "\n",include_str!("timing.js"), "\n", include_str!("decisions.js"),
+                "\n", include_str!("jobs.js")
+            )),
             _ => return Err("404 Not Found"),
         })),
         (Some("POST"), Some("/api")) => {

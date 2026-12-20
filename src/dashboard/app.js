@@ -9,6 +9,10 @@ const e = escapeHTML;
 const paths = {
   rules: 'M4 5h7l3 3h6v12H4zM8 12h8M8 16h5',
   today: 'M4 5h16v16H4z M4 10h16M8 3v4m8-4v4M8 15l3 3 5-5',
+  forecast: 'M3 20h18M5 16l5-6 4 3 6-9m-6 0h6v6',
+  report: 'M5 3h10l4 4v14H5zM14 3v5h5M9 12h6M9 16h4',
+  decisions: 'M4 4v5h5M4 9a9 9 0 1 1 0 7M12 7v5l3 2',
+  jobs: 'M12 3v4M9 3h6M5 7h14v13H5zM2 12v4m20-4v4M9 12v1m6-1v1m-6 4h6',
   inbox: 'M3 13l4-9h10l4 9v7H3z M3 13h5l2 3h4l2-3h5',
   wait: 'M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18M12 7v5l4 2',
   retro: 'M4 20h16M6 16v-5m6 5V4m6 12V8',
@@ -19,7 +23,7 @@ const icon = name => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
 const btn = (action, text, id='', kind='') => `<button type="button" data-do="${e(action)}" data-id="${e(id)}" class="${kind}">${e(text)}</button>`;
 const badge = (text, warn=false) => `<span class="badge${warn?' warn':''}">${e(text)}</span>`;
 const empty = message => `<div class="empty">${e(message)}</div>`;
-const pages = {today:'今日',inbox:'受信箱',wait:'相手待ち',retro:'振り返り',rules:'学習履歴',settings:'設定'};
+const pages = {today:'今日',inbox:'受信箱',wait:'相手待ち',forecast:'見通し',report:'報告',retro:'振り返り',decisions:'判断履歴',jobs:'AI依頼',rules:'学習履歴',settings:'設定'};
 const states = {done:'完了',not_done:'未完了',waiting:'相手待ち継続',carried:'持ち越し',planned:'予定',in_progress:'進行中',dropped:'取り下げ',backlog:'未計画'};
 const isOpen = t => ['planned','in_progress'].includes(t.state);
 const isActive = c => ['waiting','replied'].includes(c.status);
@@ -28,12 +32,21 @@ const dateLabel = date => new Date(date+'T12:00:00').toLocaleDateString('ja-JP',
 const localInput = date => new Date(date.getTime()-date.getTimezoneOffset()*60000).toISOString().slice(0,16);
 const newId = () => crypto.randomUUID();
 let data, page='today', busy=false, refreshing=false, toastTimer, submitDialog, reviewDate;
+let opener;
+$('editor').addEventListener('cancel',event=>{ if(busy) event.preventDefault(); });
+$('editor').addEventListener('close',()=>{
+  if($('editor').open) return;
+  const controls=[...document.querySelectorAll('button[data-do]')];
+  const prior=controls.find(b=>!b.closest('dialog') && b.dataset.do===opener?.do && b.dataset.id===opener?.id);
+  (prior||document.querySelector('nav [aria-current]'))?.focus({preventScroll:true});
+});
 const active = () => data.commitments.filter(isActive).sort((a,b)=>new Date(a.next_check)-new Date(b.next_check));
-const isDue = c => c.next_check && new Date(c.next_check) <= new Date(data.now);
+const planningNow = () => new Date(data.demo?data.planning_at:data.now);
+const isDue = c => c.next_check && new Date(c.next_check) <= planningNow();
 const due = () => active().filter(isDue);
 const isBlocked = t => data.blocked_task_ids.includes(t.id);
 const closed = () => !!data.day?.closed_at;
-const task = id => [...data.tasks,...data.backlog].find(t=>t.id===id);
+const task = id => [...data.tasks,...data.backlog,...data.portfolio.tasks].find(t=>t.id===id);
 const promise = id => data.commitments.find(c=>c.id===id);
 const recent = () => Object.values(Object.fromEntries(data.source_sync.map(r=>[r.source,r])));
 const errorText = msg => ({carry_blocked:'持ち越し上限です。分割・期限変更・取り下げを選んでください。'}[msg] || msg);
@@ -54,8 +67,13 @@ function dialog(title,fields,accept,callback) {
   $('dialog-title').textContent=title;
   $('fields').innerHTML=fields; $('warning').textContent='';
   $('submit').textContent=accept; $('submit').hidden=!accept;
+  delete $('submit').dataset.disabled;
   submitDialog=callback;
-  if(!$('editor').open) $('editor').showModal();
+  if(!$('editor').open) {
+    opener={...document.activeElement?.dataset};
+    $('editor').showModal();
+  }
+  $('editor').scrollTop=0;
   $('fields').querySelector('input:not([type=checkbox]),textarea,select')?.focus();
 }
 function ask(title,text,ok,callback) {
@@ -72,18 +90,23 @@ async function exclusive(fn) {
   finally {
     busy=false;
     document.body.removeAttribute('aria-busy');
-    if($('submit')) $('submit').disabled=false;
+    if($('submit')) $('submit').disabled=$('submit').dataset.disabled==='true';
   }
 }
+$('form').addEventListener('input',()=>{ $('warning').textContent=''; });
 $('form').addEventListener('submit',event=>{
   event.preventDefault();
   if(submitDialog) exclusive(()=>submitDialog(Object.fromEntries(new FormData($('form')))));
 });
 async function change(action,args,message) {
   const result=await api(action,args);
-  await refresh();
+  try { await refresh(); }
+  catch(err) {
+    $('editor').close();
+    throw Error(message+'。画面の更新に失敗しました。再登録せず更新してください。');
+  }
   $('editor').close();
-  notify(message);
+  notify(result.journal_warning || message, !!result.journal_warning);
   return result;
 }
 let serial=0;
@@ -95,13 +118,23 @@ async function refresh(auto=false) {
   $('date').textContent=dateLabel(data.date);
   $('heading').textContent=page==='today'?'今日の仕事':pages[page];
   $('refresh').innerHTML=icon('refresh');
-  const counts={inbox:data.candidates.length,wait:due().length+updates().length};
+  const counts={inbox:data.candidates.length,wait:due().length+updates().length,
+    jobs:Object.values(data.brief.jobs).filter(j=>jobForReview(j)||['returned','failed'].includes(j.state)).length};
   const navHTML=Object.entries(pages).map(([k,v])=>
     `<button data-do="page" data-id="${k}" ${page===k?'aria-current="page"':''}>${icon(k)}${v}${counts[k]?`<b>${counts[k]}</b>`:''}</button>`).join('');
   $('connection').innerHTML=`<span class="dot"></span>${data.demo?'デモモード':data.privacy.ai_endpoint?'AI 支援あり':data.privacy.sources.length?'業務連携あり':'ローカルのみ'}`;
   document.title=`${pages[page]} — Dayloop`;
   let body;
-  if(page==='retro') body=retroPage(await api('retro_week',{date:reviewDate||data.date}));
+  if(page==='retro') {
+    const date=reviewDate||data.date;
+    const week=await api('retro_week',{date});
+    const insights=await insightsPanel(week.to<data.date?week.to:data.date);
+    body=retroPage(week,insights);
+  }
+  else if(page==='forecast') body=await forecastPage();
+  else if(page==='report') body=await reportPage();
+  else if(page==='decisions') body=await decisionsPage();
+  else if(page==='jobs') body=await jobsPage();
   else if(page==='rules') body=rulesPage(await api('learned_rules'));
   else if(page==='settings') body=settingsPage(await api('history'));
   else body={today:todayPage,inbox:inboxPage,wait:waitPage}[page]();
@@ -116,13 +149,24 @@ const taskMeta = t => [t.estimate_min?`${t.estimate_min}分`:'見積なし',
   t.carried_count?`持ち越し ${t.carried_count}回`:'', t.state_reason].filter(Boolean).join('　');
 function taskItem(t) {
   const open=isOpen(t), waiting=open && isBlocked(t);
+  const job=data.brief.jobs[t.id];
+  const paused=data.resumes.items.some(r=>r.id===t.id);
+  const dependent=data.capacity.dependency_notes[t.id];
   return `<div class="item ${t.state==='done'?'done':''}">
     <div class="title"><strong>${e(t.title)}</strong><small class="${open && t.due && t.due<data.date?'danger':''}">${e(taskMeta(t))}</small></div>
-    ${badge(waiting?'相手待ち':states[t.state],waiting)}
+    ${job?btn('jobs-open','AI依頼 ・ '+jobStates[job.state],job.id,'plain'):badge(waiting?'相手待ち':dependent?'先行作業あり':paused?'中断中':data.brief.checks[t.id]?.answered?'日中確認済み':states[t.state],waiting||!!dependent)}
+    ${open&&t.state==='in_progress'&&!waiting&&!dependent?clockButton(t):''}
     ${open?btn('edit-task','操作',t.id):''}</div>`;
 }
 function focus(t) {
   if(!t) {
+    if(!closed() && (data.capacity.calendar_status==='off'||data.capacity.reserved_min&&data.capacity.overflow.length)) {
+      const off=data.capacity.calendar_status==='off';
+      return `<section class="focus"><div class="eyebrow">勤務枠を確認</div>
+        <h2>${off?'今日は休業日です':'仮確保を守ると入らない仕事があります'}</h2>
+        <p>提出に影響する予定と、残りの仕事を確認してください。</p>
+        ${btn(off?'calendar':'replan',off?'勤務枠を確認':'時間配分を見直す',data.date,'primary')}</section>`;
+    }
     const title=closed()?'今日の仕事を終了しました':data.waiting_count?'今は相手の返答を待っています':
       data.tasks.length?'今日の予定をすべて確認しました':'最初の仕事を登録しましょう';
     const hint=data.waiting_count?`相手待ち ${data.waiting_count}件。確認時刻をチェックできます。`:
@@ -134,31 +178,41 @@ function focus(t) {
   const started=t.state==='in_progress';
   const slot=data.capacity.slots.find(x=>x.id===t.id);
   const timing=slot?`　${slot.start}〜${slot.end}`:data.capacity.overflow.includes(t.id)?'　空き時間に収まりません':'';
-  return `<section class="focus"><div class="eyebrow">${started?'進行中の仕事':'次に取り組む仕事'}</div>
-    <h2>${e(t.title)}</h2><p>${e(taskMeta(t)+timing)}</p><div class="row">
-    ${started?'':btn('start','▷　開始する',t.id,'primary')}
+  const q=data.brief.decision;
+  return `<section class="focus"><div class="eyebrow">${periodTitle[data.brief.period]} ・ ${started?'進行中の仕事':'次に取り組む仕事'}</div>
+    <h2>${e(t.title)}</h2><p>${e(taskMeta(t)+timing)}<br>${e(q?.reason)}${e(q?.consequence)}</p><div class="row">
+    ${started?clockButton(t):btn('start','▷　開始する',t.id,'primary')}
     ${btn('done','✓　完了',t.id,started?'primary':'')}${btn('new-wait','相手待ち',t.id)}</div></section>`;
 }
 function promiseItem(c) {
   return `<div class="item"><div class="title"><strong>${e(c.request)}</strong>
-    <small>${e(c.counterparty)}　${e(fmt(c.next_check))}</small></div>
+    <small>${e(c.counterparty)}　確認 ${e(fmt(c.next_check))}</small>
+    ${c.status==='waiting'&&c.missing_items?.length?`<small class="danger unresolved">未回答　${e(c.missing_items.join('、'))}</small>`:''}</div>
     ${c.status==='replied'?badge('返答あり'):isDue(c)?badge('確認時刻',true):''}
     ${btn('promise','確認',c.id)}</div>`;
 }
 function capacityPanel(c) {
   const warning=c.shortage_min?`見積分だけで ${c.shortage_min}分不足`:
     c.overflow.length?`連続した空き枠に収まらない仕事 ${c.overflow.length}件`:'';
-  return `<p>残りの空き ${c.free_min}分 ・ 見積 ${c.estimated_min}分</p>
+  const reliable=knownCalendar(c.calendar_status)&&!c.invalid_events;
+  const balance=reliable&&!c.unestimated.length&&!c.overflow.length&&!c.uncertain.length&&!c.booking_alerts.length?
+    ` ・ 残り ${Math.max(0,c.free_min-c.reserved_min-c.estimated_min)}分`:' ・ 残り未判定';
+  return `<p>${reliable?'作業枠':'参考枠'} ${c.free_min-c.reserved_min}分 ・ 見積 ${c.estimated_min}分${balance}</p>
+    ${c.reserved_min?`<small>待ち時間の後の作業や予約に ${c.reserved_min}分を確保済み</small>`:''}
     <small>${c.start===c.end?'本日の勤務時間は終了':e(c.start)+'〜'+e(c.end)+' ・ 予定 '+c.busy_min+'分'} ・ 未見積 ${c.unestimated.length}件</small>
     ${warning?`<p>${badge(warning,true)}</p>`:''}
+    ${c.booking_alerts.concat(c.uncertain).map(s=>`<p class="danger">${e(s)}</p>`).join('')}
     ${c.invalid_events?`<p class="danger">時刻が不明な予定 ${c.invalid_events}件を除外</p>`:''}
-    ${btn('replan','時間配分を見直す','','plain')}`;
+    <div class="row">${btn('replan','時間配分を見直す','','plain')}${btn('page','来週まで見る','forecast','plain')}</div>`;
 }
 function replanDialog() {
   const p=data.capacity;
   const list=(ids,label)=>ids.map(id=>`<div class="item"><div class="title"><strong>${e(task(id)?.title)}</strong><small>${label}</small></div>${btn('estimate',task(id)?.estimate_min?'見積を変更':'見積を追加',id)}${btn('edit-task','調整する',id)}</div>`).join('');
-  dialog('残り時間の使い方',`<p>空き ${p.free_min}分 ・ 最長の空き枠 ${p.largest_gap_min}分</p>
-    <p class="muted">取り込んだ予定と現在時刻を基に、相手待ちを除いています。着手中の仕事は残りの分数に見積を直せます。</p>
+  dialog('残り時間の使い方',`<p>空き ${p.free_min}分 ・ うち仮確保 ${p.reserved_min}分</p>
+    <p class="muted">${knownCalendar(p.calendar_status)?'勤務枠と予定を反映しました。':'取得済みの範囲での参考値です。予定を確認してください。'}着手中の仕事は残りの分数に見積を直せます。</p>
+    ${p.reservations.map(s=>`<div class="item"><time>${e(s.start)}〜${e(s.end)}</time><div class="title">${e(s.title)}</div>${badge('仮確保',true)}</div>`).join('')}
+    ${p.booking_holds.map(s=>`<div class="item"><time>${e(s.start)}〜${e(s.end)}</time><div class="title">${e(s.title)}</div>${badge('予約の余白')}</div>`).join('')}
+    ${p.booking_alerts.concat(p.uncertain).map(s=>`<p class="danger">${e(s)}</p>`).join('')}
     ${p.slots.map(s=>`<div class="item"><time>${e(s.start)}〜${e(s.end)}</time><div class="title">${e(s.title)}</div>${btn('estimate','見積を変更',s.id)}</div>`).join('')}
     ${list(p.overflow,'要調整 ・ 持ち越しや分割を検討') + list(p.unestimated,'見積がありません')}
     <small>選んで記録するまで予定は変わりません。</small>`,'',null);
@@ -173,25 +227,29 @@ function todayPage() {
     return local.slice(0,10)===data.date?local.slice(11,16):fmt(stamp);
   };
   const events=data.events.map(x=>`<div class="item"><time>${e(eventTime(x.start))}〜${e(eventTime(x.end))}</time><div class="title"><strong>${e(x.subject)}</strong><small>${e(x.location||'')}</small></div></div>`).join('');
-  const prev=data.unclosed_days[0];
-  const planButton=closed()?badge('終了済み'):data.day?.plan_confirmed_at?badge('計画確定'):btn('plan','計画を確定',data.date,'small');
-  return `${data.demo?'<div class="alert">デモモード　サンプル専用の一時フォルダを使っています。外部連携は無効です。</div>':!data.initialized?`<div class="alert spread">外部連携はオフです。このまま手入力で使えます。${btn('page','利用方法を選ぶ','settings','plain')}</div>`:''}
-    ${prev?`<div class="alert spread">${e(prev)} の確認が残っています。${btn('closure','残件を確認',prev,'plain')}</div>`:''}
+  const planButton=closed()?badge('終了済み'):data.brief.plan_changed?btn('plan','変更後の計画を確認',data.date,'small'):
+    data.day?.plan_confirmed_at?badge('計画確定'):btn('plan','計画を確定',data.date,'small');
+  return `<div class="layout"><div class="column">
+    ${leadingDecision()}
+    ${resumePanel()}
+    ${impactEntry()}
+    ${previousList()}
     ${checks?`<div class="alert spread">確認時刻の約束 ${due().length}件・変更提案 ${updates().length}件${btn('page','内容を見る','wait','plain')}</div>`:''}
-    <div class="layout"><div class="column">
-    ${focus(data.next_task)}
-    <section><div class="spread"><h2>今日のタスク　${ts.length}</h2>${planButton}</div>
+    <section><div class="spread"><h2>今日のタスク　${ts.length}</h2>
+      <div class="row">${closed()?'':btn('preview-day','仮計画を見る','','plain')}${planButton}</div></div>
       ${ts.map(taskItem).join('')||empty('まだタスクがありません。')}
       <footer>${btn('page','未計画を見る','inbox','plain')}${closed()&&!checks?'':btn('closure','終業前の確認',data.date)}</footer>
-    </section></div>
-    <div class="column"><section><div class="spread"><h2>今日の進捗</h2><small>完了</small></div>
+    </section>${deadlinePanel()}${deliveryPanel()}</div>
+    <div class="column">
+    ${data.demo?'<div class="alert">デモモード　15時の計画で試せます。サンプル専用の一時フォルダを使い、外部連携は無効です。</div>':!data.initialized?`<div class="alert spread">外部連携はオフです。このまま手入力で使えます。${btn('page','利用方法を選ぶ','settings','plain')}</div>`:''}
+    <section><div class="spread"><h2>今日の進捗</h2><small>完了</small></div>
     <div class="progress"><strong>${done} / ${ts.length}</strong><small>${data.waiting_count}件が相手待ち</small></div>
     <progress aria-label="完了したタスク" max="${ts.length||1}" value="${done}"></progress>
     ${capacityPanel(data.capacity)}</section>
     <section><div class="spread"><h2>相手待ち</h2>${btn('page','一覧','wait','plain')}</div>
       ${active().slice(0,3).map(promiseItem).join('')||empty('次に確認する約束はありません。')}
       ${btn('new-wait','＋ 約束を追加','','plain')}</section>
-    <section><h2>カレンダー</h2>${events||empty('取り込んだ予定はありません。')}</section>
+    <section><h2>カレンダー</h2>${calendarPanel(data.calendar,events)}</section>
     <section><div class="spread"><h2>受信箱</h2>${btn('page','開く','inbox','plain')}</div><p>新しい候補 ${data.candidates.length}件</p>${syncStatus()}</section>
     </div></div>`;
 }
@@ -201,7 +259,7 @@ function syncStatus() {
 }
 function inboxPage() {
   const candidates=data.candidates.map(c=>`<div class="item"><div class="title"><strong>${e(c.title)}</strong>
-    <small>${e(c.source)} ・ ${c.age_days}日経過</small></div>${closed()?'':btn('accept','今日に追加',c.id)}${btn('backlog','未計画へ',c.id)}${btn('reject','却下',c.id)}</div>`);
+    <small>${e(deliveryOrigin(c))} ・ ${c.age_days}日経過</small></div>${candidateDelivery(c)}${closed()?'':btn('compare-candidate','影響を試算',c.id)+btn('accept','今日に追加',c.id)}${btn('backlog','未計画へ',c.id)}${btn('reject','却下',c.id)}</div>`);
   const backlog=data.backlog.map(t=>`<div class="item"><div class="title"><strong>${e(t.title)}</strong><small>${e(taskMeta(t))}</small></div>
     ${isBlocked(t)?badge('相手待ち',true):closed()?'':btn('schedule',t.carried_from?'再開する':'今日に追加',t.id)}</div>`);
   return `<section><h2>新しい候補　${candidates.length}</h2>${candidates.join('')||empty('確認待ちの候補はありません。')}</section>
@@ -220,7 +278,7 @@ function waitPage() {
 
 const stat = (name,amount) => `<div class="stat"><small>${e(name)}</small><strong>${e(amount)}</strong></div>`;
 let weeklyView;
-function retroPage(r) {
+function retroPage(r,insights) {
   weeklyView=r;
   const t=r.totals, last=r.previous.totals;
   const span=minutes=>minutes==null?'—':minutes<60?minutes+'分':Math.floor(minutes/60)+'時間'+(minutes%60?minutes%60+'分':'');
@@ -242,6 +300,7 @@ function retroPage(r) {
   ];
   return `<section class="period"><div class="spread">${btn('week','‹ 前週',r.from+'|-7')}<h2>${e(r.from)} 〜 ${e(r.to)}</h2>${btn('week','翌週 ›',r.from+'|7')}</div></section>
     <div class="stats">${stat('予定',t.planned+'件')}${stat('完了',t.done+'件')}${stat('持ち越し',t.carried+'件')}${stat('予定全体の完了率',pct(t.plan_completion_pct))}</div>
+    ${insights}
     <div class="layout review"><section><h2>前週との比較</h2>
     <small>比較する前週　${e(r.previous.from)} 〜 ${e(r.previous.to)}</small>
     <table><thead><tr><th scope="col">指標</th><th scope="col">選択週</th><th scope="col">前週</th></tr></thead>
@@ -299,11 +358,40 @@ function saveSettings(local) {
 const input = (name,label,props='')=>`<label>${e(label)}<input name="${name}" ${props}></label>`;
 const evidence = input('evidence','確認した内容・根拠','required maxlength="500"');
 function newTask(draft={}) {
+  const op_id=newId();
   dialog(draft.kind?'仕事の下書きを確認':'仕事を登録',input('title','仕事の名前',`required maxlength="250" placeholder="例　仕様書をレビューする" value="${e(draft.title)}"`)+
     `<div class="cols">${input('min','見積（分）',`type="number" min="1" max="10080" placeholder="30" value="${e(draft.estimate_min)}"`)}${input('due','期限',`type="date" value="${e(draft.due)}"`)}</div>
+    ${allowanceOption()}
     <div class="row">${btn('quick','文章から入力','','plain')}${btn('new-wait','相手待ちを登録','','plain')}</div>
-    <label><input type="checkbox" name="backlog" ${closed()?'checked disabled':''}>未計画に入れる</label>`,
-    '登録する',f=>change('add_task',{title:f.title,estimate_min:f.min?Number(f.min):null,due:f.due||null,backlog:closed()||!!f.backlog},'仕事を登録しました'));
+    ${deliverySelect()}<div id="delivery-hints" aria-live="polite"></div>
+    <label><input type="checkbox" name="backlog" ${closed()?'checked disabled':draft.backlog?'checked':''}>未計画に入れる</label>
+    ${closed()?'':btn('compare','今日引き受ける影響を試算')}`,
+    '登録する',f=>{
+      const args={title:f.title,estimate_min:f.min?Number(f.min):null,due:f.due||null,backlog:closed()||!!f.backlog};
+      if(!f.delivery_id) return change('add_task',args,'仕事を登録しました');
+      const d=deliveryById(f.delivery_id);
+      return change('work_link',{...args,id:d.id,expected_revision:d.revision,op_id,confirmed:true,
+        evidence:'手入力で選択　'+f.title},'提出に仕事を追加しました');
+    });
+  const field=$('form').elements.namedItem('title'), hints=$('delivery-hints');
+  watchAllowance();
+  if(draft.delivery_id && $('form').elements.delivery_id) $('form').elements.delivery_id.value=draft.delivery_id;
+  if(!openDeliveries().length) return;
+  let pending;
+  field.oninput=()=>{
+    clearTimeout(pending);
+    const title=field.value.trim();
+    hints.replaceChildren();
+    if(!title) return;
+    pending=setTimeout(async()=>{
+      try {
+        const found=await api('work_suggest',{title});
+        if(!field.isConnected||title!==field.value.trim()) return;
+        hints.innerHTML=found.suggestions.map(h=>`<p><small>${e(h.reason)}</small><br>${btn('choose-delivery','候補　'+deliveryTitle(deliveryById(h.delivery_id))+' ・ '+deliveryShort(h.delivery_id),h.delivery_id,'plain')}</p>`).join('');
+      } catch { hints.textContent='候補を取得できませんでした。提出を一覧から選べます。'; }
+    },200);
+  };
+  field.oninput();
 }
 function quickDialog() {
   dialog('文章から入力',`<label>仕事または相手待ち<textarea name="text" maxlength="1000" required placeholder="明日までに週次報告を作る 30分"></textarea></label>
@@ -321,25 +409,45 @@ function newWait(id,draft={}) {
     input('request','依頼した内容',`required maxlength="250" value="${e(draft.request||linked?.title)}"`)+
     input('next','次に確認する日時',`required type="datetime-local" value="${localInput(draft.next_check?new Date(draft.next_check):next)}"`)+
     input('due','返答期限（任意）',`type="datetime-local" value="${draft.reply_due?localInput(new Date(draft.reply_due)):''}"`)+
-    `<label>返答まで着手できない仕事<select name="link"><option value="">関連付けなし</option>${linkOptions}</select></label>`+evidence,
-    '登録する',f=>change('commitment_register',{op_id,source:'manual',counterparty:f.who,request:f.request,
-      next_check:new Date(f.next).toISOString(),reply_due:f.due?new Date(f.due).toISOString():null,evidence:f.evidence,
-      related_task_ids:f.link?[f.link]:[],blocked_task_ids:f.link?[f.link]:[]},'相手待ちを登録しました'));
+    `<label>返答まで着手できない仕事<select name="link"><option value="">関連付けなし</option>${linkOptions}</select></label>`+requirementsFields()+evidence,
+    '登録する',f=>{
+      const items=readRequirements(), ids=f.link?[f.link]:[];
+      return change('commitment_register',{op_id,source:'manual',counterparty:f.who,request:f.request,
+        next_check:new Date(f.next).toISOString(),reply_due:f.due?new Date(f.due).toISOString():null,evidence:f.evidence,
+        ...(items.length?{requirements:items}:{related_task_ids:ids,blocked_task_ids:ids})},'相手待ちを登録しました');
+    });
+  bindRequirements();
   if(draft.evidence) $('form').elements.evidence.value=draft.evidence;
 }
 function promiseDialog(c) {
   const op_id=newId();
-  const next=new Date(Math.max(Date.now(),new Date(c.next_check).getTime())+30*60000);
+  const limit=data.capacity.deadlines.filter(d=>d.latest&&d.commitment_ids.includes(c.id)).map(d=>d.latest).sort()[0];
+  const now=data.demo?planningNow().getTime():Date.now();
+  const end=limit?new Date(data.date+'T'+limit).getTime():Infinity;
+  const earliest=(Math.floor(now/60000)+1)*60000;
+  const target=limit?Math.max(end-10*60000,earliest):Math.max(now+30*60000,new Date(c.next_check).getTime());
+  const next=target<end?localInput(new Date(target)):'';
+  const originalDue=c.reply_due?localInput(new Date(c.reply_due)):'';
   dialog(c.request,`<p>${e(c.counterparty)}　${badge(c.status==='replied'?'返答あり':'相手待ち')}</p>
     <p>次回確認　${e(fmt(c.next_check))}${c.reply_due?'　返答期限 '+e(fmt(c.reply_due)):''}</p>
     <p class="muted">登録の根拠　${e(c.evidence)}</p>
+    ${requirementDetails(c)}
+    ${btn('delivery-for-request','この依頼から提出を登録',c.id,'plain')}
     ${c.status==='replied'?`<p>返答　${e(c.reply?.content)}</p>`:''}
-    <div class="row">${isDue(c)?btn('later','30分後に再通知',c.id):''}
+    <div class="row">${isDue(c)&&now+30*60000<end?btn('later','30分後に再通知',c.id):''}
     ${c.status==='waiting'?btn('reply','返答あり',c.id)+btn('draft','催促文の下書き',c.id):''}</div>
-    <label>処理<select id="decision" name="action"><option value="defer">次回の確認日時を指定</option><option value="settle">決着を記録（仕事は完了しません）</option></select></label>
-    ${input('next','次回確認',`type="datetime-local" required value="${localInput(next)}"`)}${evidence}`,
+    <label>処理<select id="decision" name="action"><option value="defer">次回の確認日時を指定</option>${pendingRequirements(c).length?'<option value="cancel">依頼を取り消す（残った待ちを解除）</option>':'<option value="settle">決着を記録（仕事は完了しません）</option>'}</select></label>
+    ${limit?`<p class="alert" id="limit-advice">最終受領は ${e(limit)} です。${next?'それより前に確認してください。':'次に確認できる時刻では間に合いません。今すぐ受領状況を確認し、提出先に相談してください。'}</p>`:''}
+    ${input('next','次回確認',`type="datetime-local" required value="${next}" min="${localInput(new Date(earliest))}"`)}
+    ${c.status==='waiting'?input('reply_due','相手の返答期限（未定なら空欄）',`type="datetime-local" value="${originalDue}"`):''}${evidence}`,
     '確認して記録',f=>change('commitment_check',{op_id,commitment_id:c.id,expected_revision:c.revision,confirmed:true,action:f.action,
-      evidence:f.evidence,...(f.action==='settle'?{}:{next_check:new Date(f.next).toISOString()})},'約束を更新しました'));
+      evidence:f.evidence,...(f.action==='defer'?{next_check:new Date(f.next).toISOString()}:{}),
+      ...(f.action==='defer'&&f.reply_due!==undefined&&f.reply_due!==originalDue?{reply_due:f.reply_due?new Date(f.reply_due).toISOString():null}:{})},'約束を更新しました'));
+  if(limit) {
+    const field=$('form').elements.next, advice=$('limit-advice'), original=advice.textContent;
+    field.oninput=()=>{advice.textContent=new Date(field.value).getTime()>=end?
+      '最終受領 '+limit+' までに確認が間に合いません。先に提出先への相談を検討してください。':original;};
+  }
 }
 function updateDialog(q) {
   const apply=q.options[1],reject=q.options[2];
@@ -348,6 +456,7 @@ function updateDialog(q) {
   const reply=q.update?.kind==='reply';
   const nextText=c=>{
     if(!c) return '対応する約束を選ぶと次回の確認日時が表示されます。';
+    if(pendingRequirements(c).length) return '一部だけ届いた場合の次回確認　'+fmt(q.update.next_check||c.next_check);
     const kept=c.next_check_guard_at && q.update.occurred_at<=c.next_check_guard_at;
     const next=q.update.next_check || (kept?c.next_check:null);
     return '次回確認　'+(next?new Date(next).toLocaleString('ja-JP',{hour12:false}):'適用時に次の対応を確認');
@@ -357,7 +466,7 @@ function updateDialog(q) {
     <div class="alert note">記録する返答<br>${e(q.update.request??q.update.evidence)}</div>
     ${q.update.request&&q.update.request!==q.update.evidence?`<small>根拠　${e(q.update.evidence)}</small>`:''}`:`<p>${e(q.question)}</p>`}
     ${apply.needs.includes('commitment_id')?`<label>対応する約束<select name="target"><option value="">未選択</option>${options}</select></label>`:''}
-    ${reply?`<p id="next-check-preview">${e(nextText(target))}</p><p class="muted">適用するとこの約束による相手待ちが解除されます。関連する仕事の完了は別途記録してください。</p>`:''}
+    ${reply?`<p id="next-check-preview">${e(nextText(target))}</p><div id="reply-selection">${replyChoice(target)}</div>`:''}
     <label>判断<select name="choice" required><option value="">選んでください</option><option value="apply">適用</option><option value="reject">却下</option></select></label>
     ${input('evidence','却下の理由（却下時は必須）')}`,'判断を確定',async f=>{
       const opt=f.choice==='apply'?apply:reject;
@@ -368,22 +477,46 @@ function updateDialog(q) {
         args.commitment_id=f.target;
       }
       if(opt.needs.includes('expected_revision')) args.expected_revision=promise(args.commitment_id)?.revision??0;
+      if(reply&&f.choice==='apply') args.received_items=readReplyItems(promise(args.commitment_id));
       await change('commitment_apply',args,'提案への判断を記録しました');
     });
   if(reply&&$('form').elements.target instanceof HTMLSelectElement) {
-    $('form').elements.target.onchange=event=>$('next-check-preview').textContent=nextText(promise(event.target.value));
+    $('form').elements.target.onchange=event=>{
+      const chosen=promise(event.target.value);
+      $('next-check-preview').textContent=nextText(chosen);
+      $('reply-selection').innerHTML=replyChoice(chosen);
+    };
   }
+}
+function replyChoice(c) {
+  if(!c) return '';
+  return replyItems(c)||'<p class="muted">適用するとこの約束による相手待ちが解除されます。関連する仕事の完了は別途記録してください。</p>';
 }
 function taskDialog(t,links,closeDate) {
   const waiting=links?.length;
-  const choices=waiting?[['continue_waiting','相手待ちを継続（未計画に戻す）'],['drop_task','仕事だけ取り下げる']]:
-    [...(!closeDate&&t.state==='planned'?[['start_task','着手する']]:[]),['finish_task','完了'],['set_not_done','未完了'],
+  const job=data.brief.jobs[t.id];
+  const note=data.resumes.items.find(r=>r.id===t.id);
+  const dependency=data.capacity.dependency_notes[t.id];
+  const decision=data.brief.checks[t.id],op_id=newId();
+  const choices=job?[['carry_over',t.carried_count>=3?'期限を変えて依頼ごと持ち越す':'AI依頼ごと持ち越す']]:
+    waiting?[['continue_waiting','相手待ちを継続（未計画に戻す）'],['drop_task','仕事だけ取り下げる']]:
+    [...(!closeDate&&!note&&!dependency&&t.state==='planned'?[['start_task','着手する']]:[]),
+      ...(!closeDate&&decision?.answered===false?[['work_check','今日中にやる（終業時に再確認）']]:[]),
+      ...(dependency?[]:[['finish_task','完了']]),['set_not_done','未完了'],
       ['carry_over',t.carried_count>=3?'期限を変えて持ち越す':'持ち越し'],['split_task','分割して次の営業日へ'],['drop_task','取り下げる']];
   dialog(t.title,`<p class="muted">${e(taskMeta(t))}</p>${waiting?`<p>${e(links.map(x=>x.counterparty+' / '+x.request).join('、'))}</p>`:''}
+    ${note?`<p>中断中　次に ${e(note.next_step)}</p>${note.ready&&!closeDate?btn('resume','ここから再開',t.id):e(note.reason)}`:''}
+    ${dependency?`<p class="danger">${e(dependency)}</p>`:''}
+    ${job?btn('jobs-open','AI依頼を確認 ・ '+jobStates[job.state],job.id,'primary'):
+      !closeDate&&!dependency&&!waiting&&!note&&t.state==='planned'&&!data.capacity.booked_ids.includes(t.id)?btn('jobs-new','AIへの依頼案を作る',t.id,'plain'):''}
+    ${!closeDate&&!dependency&&!waiting&&t.state==='in_progress'?clockButton(t):''}
     <label>処理<select name="action" id="task-action" required><option value="">選んでください</option>
     ${choices.map(([value,name])=>`<option value="${value}">${name}</option>`).join('')}</select></label>
-    <div id="reason-fields"></div>${!waiting&&!closeDate?`<div class="row">${btn('estimate','見積を調整',t.id)}${btn('new-wait','相手待ちにする',t.id)}</div>`:''}`,
+    <div id="reason-fields"></div>${!job&&!waiting&&!closeDate?`<div class="row">${btn('estimate','見積を調整',t.id)}${btn('new-wait','相手待ちにする',t.id)}</div>`:''}
+    ${closeDate?'':btn('delivery-for-task','この仕事から提出を登録',t.id,'plain')+btn('forecast-dependency','先行作業・分割を設定',t.id,'plain')}`,
     '記録する',async f=>{
+      if(f.action==='work_check') return change(f.action,{date:data.date,task_id:t.id,revision:decision.revision,
+        op_id,confirmed:true},'今日中の予定として確認しました。終業時に結果を確認します。');
       const args={id:t.id};
       if(f.action==='continue_waiting') Object.assign(args,{expected_links:links,confirmed:true});
       if(f.reason) args.reason=f.reason;
@@ -412,7 +545,7 @@ async function closure(date) {
     if(q.kind==='commitment_update') return updateDialog(q);
   }
   if(view.closed) { notify('すでに終了しています'); return; }
-  ask('今日の記録を確定',`${date} の日誌を保存します。終了後はこの日の仕事を変更できません。`,'この日を終了',async()=>{
+  ask(date===data.date?'今日の記録を確定':'この日の記録を確定',`${date} の日誌を保存します。終了後はこの日の仕事を変更できません。`,'この日を終了',async()=>{
     const result=await api('close',{date,confirmed:true});
     $('editor').close(); await refresh();
     if(result.pending_count) return closure(date);
@@ -422,6 +555,12 @@ async function closure(date) {
 
 let timer;
 async function act(action,id) {
+  if(action.startsWith('forecast-')) return forecastAction(action,id);
+  if(action.startsWith('report-')) return reportAction(action,id);
+  if(action.startsWith('insights-')) return insightsAction(action,id);
+  if(action.startsWith('decisions-')) return decisionsAction(action,id);
+  if(action.startsWith('jobs-')) return jobsAction(action,id);
+  if(action.startsWith('timing-')) return timingAction(action,id);
   const t=task(id);
   switch(action) {
     case 'onboard': $('editor').close(); page='settings'; return refresh();
@@ -448,6 +587,17 @@ async function act(action,id) {
     }
     case 'refresh': await refresh(); notify('更新しました'); return;
     case 'new': return newTask();
+    case 'compare': return impactDialog('',Object.fromEntries(new FormData($('form'))));
+    case 'compare-candidate': return impactDialog(id);
+    case 'delivery': return deliveryDialog(id);
+    case 'delivery-for-task': return deliveryDialog('',id);
+    case 'delivery-for-request': return deliveryDialog('','',id);
+    case 'delivery-submit': return deliverySubmit(id);
+    case 'candidate-delivery': return candidateDeliveryDialog(id);
+    case 'choose-delivery':
+      $('form').elements.delivery_id.value=id;
+      $('form').elements.delivery_id.focus();
+      return;
     case 'replan': await refresh(); return replanDialog();
     case 'estimate':
       return dialog('残り時間を見積もる',`<p>${e(t.title)}</p>${input('minutes','残りの作業時間（分）',`type="number" min="1" max="10080" required value="${e(t.estimate_min)}"`)}`,
@@ -459,11 +609,15 @@ async function act(action,id) {
     case 'new-wait': return newWait(id);
     case 'edit-task': return taskDialog(t,data.blockers[id]);
     case 'promise': return promiseDialog(promise(id));
+    case 'edit-requirements': return editRequirements(id);
+    case 'calendar': return calendarDialog(id||data.date);
     case 'reply': {
       const c=promise(id),op_id=newId(),occurred_at=new Date().toISOString();
-      return dialog('返答を記録',`<p>${e(c.counterparty)} / ${e(c.request)}</p>${evidence}
-        <p class="muted">関連する仕事を再開できるようにします。自動で完了にはしません。</p>`,'返答を確認して記録',
-        f=>change('record_reply',{op_id,occurred_at,evidence:f.evidence,confirmed:true,commitment_id:c.id,expected_revision:c.revision},'返答を記録しました'));
+      return dialog('返答を記録',`<p>${e(c.counterparty)} / ${e(c.request)}</p>${replyChoice(c)}${evidence}
+        <details><summary>以前に届いた返答を記録</summary>
+        ${input('arrival','実際の受領日時（空欄なら今）',`type="datetime-local" max="${localInput(new Date())}"`)}</details>`,'返答を確認して記録',
+        f=>change('record_reply',{op_id,occurred_at:f.arrival?new Date(f.arrival).toISOString():occurred_at,
+          evidence:f.evidence,received_items:readReplyItems(c),confirmed:true,commitment_id:c.id,expected_revision:c.revision},'返答を記録しました'));
     }
     case 'draft': {
       const result=await api('followup_draft',{commitment_id:id});
@@ -475,10 +629,9 @@ async function act(action,id) {
     case 'update': return updateDialog(updates().find(q=>q.target_id===id));
     case 'start': return change('start_task',{id},'着手しました');
     case 'done': return ask('仕事を完了しますか',t.title,'完了する',()=>change('finish_task',{id},'完了しました'));
-    case 'plan': {
-      const revision=data.revision;
-      return ask('計画の確認',`今日の予定 ${data.tasks.length}件で確定します。`,'確定する',()=>change('confirm_plan',{date:id,plan_revision:revision},'計画を確定しました'));
-    }
+    case 'plan': return showPlan(id);
+    case 'preview-day': await refresh(); return dayPreview();
+    case 'resume': return resumeTask(id);
     case 'closure': return closure(id);
     case 'accept': case 'backlog':
       return change('accept_candidate',{id,backlog:action==='backlog'},'候補を採用しました');
@@ -503,7 +656,8 @@ async function act(action,id) {
       d.setDate(d.getDate()+Number(n)); reviewDate=localInput(d).slice(0,10); return refresh();
     }
     case 'quit':
-      return ask('画面を終了しますか','この画面への接続を停止します。保存した記録は残ります。','終了する',async()=>{
+      return ask('画面を終了しますか','この画面への接続を停止します。保存した記録は残ります。'+
+        (reportEdited()&&reportCopied!==reportText?'報告の編集内容は保存されません。必要なら終了前にコピーしてください。':''),'終了する',async()=>{
         clearInterval(timer); await api('shutdown'); sessionStorage.removeItem('session');
         document.body.innerHTML='<main>Dayloop を終了しました。タブを閉じてください。</main>';
       });
@@ -522,12 +676,13 @@ document.addEventListener('change',event=>{
     if(!event.target.checked) $('bodyShare').checked=false;
   }
   if(event.target.id==='decision') {
-    const field=$('form').elements.next;
-    field.disabled=field.parentElement.hidden=event.target.value==='settle';
+    for(const field of [$('form').elements.next,$('form').elements.reply_due].filter(Boolean)) {
+      field.disabled=field.parentElement.hidden=event.target.value!=='defer';
+    }
   }
 });
 refresh().then(()=>{
-  if(!data?.initialized&&!data?.demo&&!data?.tasks.length&&!data?.commitments.length&&!data?.backlog.length&&!data?.candidates.length) {
+  if(!data?.initialized&&!data?.demo&&!data?.tasks.length&&!data?.commitments.length&&!data?.backlog.length&&!data?.candidates.length&&!data?.portfolio.deliveries.length) {
     dialog('Dayloop を始める',`<h3>このPCで仕事を管理します</h3>
       <p>最初は外部サービスやAIに接続しません。後から設定で変更できます。</p>
       <p class="muted">① 今日の仕事を登録　② 依頼の返答を確認　③ 終業前に日誌を保存</p>

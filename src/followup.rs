@@ -108,7 +108,15 @@ pub fn detect(
         {
             continue;
         }
-        let after_registration = ["created_at", "last_source_at"]
+        let outstanding = commitment::missing_names(&c)
+            .into_iter()
+            .any(|name| topic_matches(name, subject));
+        // A second message covering a different item may have arrived before
+        // the first was manually logged. Only suggest it, never apply it here.
+        let guard=if outstanding && c["last_update"]["kind"]=="reply" {
+            "last_non_reply_at"
+        } else {"last_source_at"};
+        let after_registration = ["created_at", guard]
             .iter()
             .filter_map(|k| c[*k].as_str())
             .all(|s| DateTime::parse_from_rfc3339(s).is_ok_and(|t| instant > t));
@@ -117,7 +125,10 @@ pub fn detect(
         }
         let reference = c["source_ref"].as_str().filter(|s| !s.is_empty());
         let same_thread = thread.is_some() && thread == reference;
-        if same_thread || topic_matches(c["request"].as_str().unwrap_or_default(), subject) {
+        if same_thread
+            || outstanding
+            || topic_matches(c["request"].as_str().unwrap_or_default(), subject)
+        {
             matches.push(c["id"].clone());
         }
     }
@@ -160,11 +171,20 @@ pub fn draft(store: &Store, id: &str) -> Result<Value> {
         "様"
     };
     let request = c["request"].as_str().context("依頼内容が不明です")?;
+    let outstanding = commitment::missing_names(&c);
+    let topic = if outstanding.is_empty() {
+        format!("「{request}」")
+    } else {
+        format!(
+            "「{request}」のうち、未回答の「{}」",
+            outstanding.join("・")
+        )
+    };
     let when = c["reply_due"]
         .as_str()
         .map(|s| format!("\n回答希望日時は{}です。", util::local_datetime(s)))
         .unwrap_or_default();
-    let text=format!("{who}{honorific}\n\n先日お願いした「{request}」について、現在の状況を教えていただけますか。{when}\nお時間がかかる場合は、ご回答の目安をお知らせいただけると助かります。\nよろしくお願いいたします。");
+    let text=format!("{who}{honorific}\n\n先日お願いした{topic}について、現在の状況を教えていただけますか。{when}\nお時間がかかる場合は、ご回答の目安をお知らせいただけると助かります。\nよろしくお願いいたします。");
     Ok(json!({"commitment_id":c["id"],"revision":c["revision"],"draft":text,"sent":false}))
 }
 
@@ -182,9 +202,13 @@ pub fn record_reply(store: &Store, args: &Value) -> Result<Value> {
             "source":"manual-reply","external_id":op,"kind":"reply",
             "commitment_id":id,"occurred_at":args["occurred_at"],"evidence":args["evidence"]
         }))?;
-        commitment::dispatch(store,"commitment_apply",&json!({
+        let mut apply = json!({
             "op_id":format!("reply-apply-{op}"),"action":"apply","confirmed":true,
             "commitment_id":id,"update_id":p["update"]["id"],"expected_revision":args["expected_revision"]
-        }))
+        });
+        if let Some(items) = args.get("received_items") {
+            apply["received_items"] = items.clone();
+        }
+        commitment::dispatch(store, "commitment_apply", &apply)
     })
 }

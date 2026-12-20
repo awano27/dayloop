@@ -2,7 +2,9 @@
 //! which of them are task candidates.
 
 use anyhow::Result;
+use std::{collections::BTreeMap, path::Path};
 
+use super::recap::{action_body, heading, Section};
 use crate::store::Store;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,31 +50,16 @@ pub fn classify_line(line: &str) -> MinuteLine {
     MinuteLine::Ignore
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Section {
-    None,
-    Decision,
-    Share,
-}
-
 pub fn read_minutes(text: &str) -> Vec<MinuteLine> {
-    let mut section = Section::None;
+    let mut section = Section::Other;
     let mut out = Vec::new();
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() {
             continue;
         }
-        if line == "決定事項" || line == "# 決定事項" {
-            section = Section::Decision;
-            continue;
-        }
-        if line == "共有事項" || line == "# 共有事項" {
-            section = Section::Share;
-            continue;
-        }
-        if line.starts_with('#') {
-            section = Section::None;
+        if let Some(next) = heading(line) {
+            section = next;
             continue;
         }
         match classify_line(line) {
@@ -82,20 +69,18 @@ pub fn read_minutes(text: &str) -> Vec<MinuteLine> {
                 continue;
             }
         }
-        let Some(body) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) else {
-            out.push(MinuteLine::Ignore);
-            continue;
+        let bullet = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .map(str::trim)
+            .filter(|body| !body.is_empty());
+        let item = match section {
+            Section::Decision => bullet.map(|body| MinuteLine::Action(body.to_owned())),
+            Section::Actions => action_body(line).map(|body| MinuteLine::Action(body.to_owned())),
+            Section::Share => bullet.map(|_| MinuteLine::Info),
+            Section::Other => None,
         };
-        let body = body.trim();
-        if body.is_empty() {
-            out.push(MinuteLine::Ignore);
-            continue;
-        }
-        match section {
-            Section::Decision => out.push(MinuteLine::Action(body.to_string())),
-            Section::Share => out.push(MinuteLine::Info),
-            Section::None => out.push(MinuteLine::Ignore),
-        }
+        out.push(item.unwrap_or(MinuteLine::Ignore));
     }
     out
 }
@@ -127,7 +112,7 @@ pub fn judge_ignored(
     let raws: Vec<&str> = text
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty() && !is_heading(line))
+        .filter(|line| !line.is_empty() && heading(line).is_none())
         .collect();
     ruled
         .into_iter()
@@ -168,10 +153,7 @@ fn judge_one(
     }
 }
 
-fn is_heading(line: &str) -> bool {
-    matches!(line, "決定事項" | "# 決定事項" | "共有事項" | "# 共有事項") || line.starts_with('#')
-}
-
+#[derive(Default)]
 pub struct MinuteReport {
     pub actions: usize,
     pub skipped: usize,
@@ -180,8 +162,14 @@ pub struct MinuteReport {
 }
 
 pub fn ingest(store: &Store, text: &str) -> Result<MinuteReport> {
+    // Anonymous input has no document identity. Preserve the original API and
+    // its replay keys without attributing old rows to an arbitrary file.
+    save_lines(store, parse(text), None)
+}
+
+fn parse(text: &str) -> Vec<MinuteLine> {
     let cfg = crate::config::load();
-    let lines = if cfg.minutes.generator.eq_ignore_ascii_case("llm") && jev_ready(&cfg) {
+    if cfg.minutes.generator.eq_ignore_ascii_case("llm") && jev_ready(&cfg) {
         let mut decider = crate::jev::HttpDecider {
             route: crate::jev::route_of(&cfg.jev.route),
             timeout_ms: cfg.jev.timeout_ms,
@@ -193,33 +181,128 @@ pub fn ingest(store: &Store, text: &str) -> Result<MinuteReport> {
         judge_ignored(text, &mut decider, floor)
     } else {
         read_minutes(text)
-    };
-    let tx = store.connection().unchecked_transaction()?;
-    let mut report = MinuteReport {
-        actions: 0,
-        skipped: 0,
-        info: 0,
-        ignored: 0,
-    };
-    for (i, line) in lines.into_iter().enumerate() {
-        match line {
-            MinuteLine::Action(title) => {
-                let source_ref = format!("minutes:{i}:{title}");
-                if store
-                    .add_candidate(&title, "meeting", Some(&source_ref))?
-                    .is_some()
-                {
-                    report.actions += 1;
-                } else {
-                    report.skipped += 1;
-                }
-            }
-            MinuteLine::Info => report.info += 1,
-            MinuteLine::Ignore => report.ignored += 1,
-        }
     }
-    tx.commit()?;
-    Ok(report)
+}
+
+// Stable FNV-1a identifiers, not credentials. Keep paths and the raw note
+// out of source_ref; only the display name travels with a candidate or task.
+fn fingerprint(bytes: &[u8]) -> u128 {
+    bytes
+        .iter()
+        .fold(0x6c62272e07bb014262b821756295c58d, |hash, &byte| {
+            (hash ^ u128::from(byte)).wrapping_mul(0x0000000001000000000000000000013b)
+        })
+}
+
+struct Document {
+    id: u128,
+    name: String,
+    inbox_recap: bool,
+}
+
+/// Both CLI and inbox imports use the same document and item identities.
+/// The inbox is portable with a restored ledger. Outside it, two identically
+/// named files in different directories are distinct documents.
+pub fn ingest_file(store: &Store, path: &Path) -> Result<MinuteReport> {
+    let path = path.canonicalize()?;
+    let raw = std::fs::read_to_string(&path)?;
+    let text = if matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("html" | "htm")
+    ) {
+        super::strip_tags(&raw)
+    } else {
+        raw
+    };
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let inbox = crate::paths::inbox_dir().canonicalize().ok();
+    let in_inbox = inbox
+        .as_deref()
+        .is_some_and(|dir| path.parent() == Some(dir));
+    let id = if in_inbox {
+        fingerprint(format!("inbox/{name}").as_bytes())
+    } else {
+        fingerprint(path.as_os_str().as_encoded_bytes())
+    };
+    // Preserve deterministic local parsing for meeting recaps, including
+    // their inline labels, decisions and non-action sections in source order.
+    let has_recap = text.lines().any(|line| heading(line) == Some(Section::Actions));
+    let document = Document {
+        id,
+        name,
+        inbox_recap: in_inbox && has_recap,
+    };
+    let lines = if has_recap {
+        read_minutes(&text)
+    } else {
+        parse(&text)
+    };
+    save_lines(store, lines, Some(document))
+}
+
+fn save_lines(
+    store: &Store,
+    lines: Vec<MinuteLine>,
+    document: Option<Document>,
+) -> Result<MinuteReport> {
+    store.write_atomic(|| {
+        let mut report = MinuteReport::default();
+        let mut occurrences = BTreeMap::<String, usize>::new();
+        for (i, line) in lines.into_iter().enumerate() {
+            let title = match line {
+                MinuteLine::Action(title) => title,
+                MinuteLine::Info => {
+                    report.info += 1;
+                    continue;
+                }
+                MinuteLine::Ignore => {
+                    report.ignored += 1;
+                    continue;
+                }
+            };
+            let source_ref = if let Some(doc) = &document {
+                // An inserted paragraph must not turn every later action into
+                // a new one. Repeated actions in one document remain distinct.
+                let n = occurrences.entry(title.clone()).or_default();
+                *n += 1;
+                if doc.inbox_recap && *n == 1 {
+                    // The old recap importer already stored the inbox basename.
+                    let old = format!("minutes:{}:{title}", doc.name);
+                    let seen: bool = store.connection().query_row(
+                        "SELECT EXISTS(SELECT 1 FROM candidates WHERE source_ref=?1
+                         UNION ALL SELECT 1 FROM rejected_refs WHERE source_ref=?1)",
+                        [old],
+                        |row| row.get(0),
+                    )?;
+                    if seen {
+                        report.skipped += 1;
+                        continue;
+                    }
+                }
+                format!(
+                    "minutes:file:{:032x}:{:032x}-{n}:{}",
+                    doc.id,
+                    fingerprint(title.as_bytes()),
+                    doc.name
+                )
+            } else {
+                format!("minutes:{i}:{title}")
+            };
+            if store
+                .add_candidate(&title, "meeting", Some(&source_ref))?
+                .is_some()
+            {
+                report.actions += 1;
+            } else {
+                report.skipped += 1;
+            }
+        }
+        Ok(report)
+    })
 }
 
 fn jev_ready(cfg: &crate::config::Config) -> bool {
