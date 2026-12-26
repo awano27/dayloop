@@ -21,7 +21,10 @@ aside { position:sticky; top:0; height:100vh; display:flex; flex-direction:colum
 .wordmark { margin:0 9px 44px; font:700 28px/1 "Segoe UI",sans-serif; letter-spacing:-1.5px; display:flex; align-items:center; gap:5px }
 .wordmark svg { width:36px; height:36px; color:var(--green) }
 nav,.stack { display:grid; gap:8px }
-nav button { width:100%; justify-content:flex-start; background:none; border:0; padding:12px 14px; color:#4c625b; font-size:15px }
+nav { gap:16px }
+nav>div { display:grid; gap:4px }
+nav small { padding:0 14px; font-size:12px; font-weight:600; letter-spacing:.06em }
+nav button { width:100%; justify-content:flex-start; background:none; border:0; padding:9px 14px; color:#4c625b; font-size:15px }
 nav button[aria-current="page"] { color:#fff; background:var(--green) }
 nav b { margin-left:auto; font-size:12px; min-width:22px; border-radius:6px; background:#dfe6dd; color:var(--green); padding:1px 5px }
 nav [aria-current] b { background:#ffffff28; color:white }
@@ -86,6 +89,8 @@ progress::-webkit-progress-value { background:#278161; border-radius:6px }
 .item button.check:after { content:""; position:absolute; inset:-9px }
 .item button.check:is(:hover,:focus-visible) { color:var(--green); border-color:var(--green) }
 .item.done .check { background:var(--green); color:white }
+.check.held { color:#934114; background:var(--cream) }
+.item .wait-line { display:block; color:#934114 }
 .sr-only { position:absolute; width:1px; height:1px; margin:-1px!important; overflow:hidden; clip-path:inset(50%); white-space:nowrap }
 .item:last-child { border:0; padding-bottom:4px }
 .item .title { flex:1 1 148px; min-width:0 }
@@ -186,7 +191,8 @@ footer { justify-content:flex-end; margin-top:22px }
   nav { display:flex; gap:4px; flex:1 }
   nav button { white-space:nowrap; width:auto; padding:9px; font-size:14px }
   .wordmark { margin:0; font-size:23px }
-  .dock { display:none }
+  .dock,nav small { display:none }
+  nav>div { display:contents }
   nav button { position:relative }
   nav b { position:absolute; top:2px; right:4px; margin:0; min-width:17px; padding:0 4px; font-size:11px; line-height:17px; border-radius:9px; background:var(--orange); color:white }
   nav [aria-current] b { background:white; color:var(--green) }
@@ -232,8 +238,9 @@ footer { justify-content:flex-end; margin-top:22px }
 @media(min-width:921px) and (max-height:780px) {
   aside { padding-block:18px }
   .wordmark { margin-bottom:18px }
-  nav { gap:3px }
-  nav button { padding-block:8px }
+  nav { gap:9px }
+  nav>div { gap:1px }
+  nav button { padding-block:6px }
 }
 fieldset, label, .cols>*, .row>* { min-width:0 }
 dialog :is(input,select,textarea) { min-width:0 }

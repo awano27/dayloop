@@ -21,6 +21,8 @@ const deliveryOption = d => `<option value="${e(d.id)}" data-revision="${d.revis
 
 function deliveryPanel() {
   const pending=openDeliveries();
+  const plans=new Map(data.capacity.deadlines.map(d=>[d.id,d]));
+  const shown=pending.filter((d,i)=>i<3||plans.has(d.id)), rest=pending.filter(d=>!shown.includes(d));
   const submitted=data.portfolio.deliveries.filter(d=>d.status==='submitted')
     .sort((a,b)=>new Date(b.submitted_at)-new Date(a.submitted_at));
   function row(d) {
@@ -28,9 +30,12 @@ function deliveryPanel() {
     const work=data.portfolio.tasks.filter(t=>d.lineage_ids.includes(t.id));
     const requests=data.commitments.filter(c=>d.commitment_ids.includes(c.id));
     const remaining=work.filter(t=>isOpen(t)||t.state==='backlog').length;
+    const plan=sent?null:plans.get(d.id);
     return `<div class="item"><div class="title">
       <strong>${e(deliveryTitle(d))}</strong>
-      <small class="${!sent&&new Date(d.deadline)<planningNow()?'danger':''}">${sent?'提出確認 '+e(fmt(d.submitted_at)):'提出期限 '+e(fmt(d.deadline))+' ・ 残り '+remaining+'件'}</small>
+      <small class="${!sent&&new Date(d.deadline)<planningNow()?'danger':''}">${sent?'提出確認 '+e(fmt(d.submitted_at)):'提出期限 '+e(fmt(d.deadline))+(plan?' ・ 提出見込み '+e(plan.finish||'未判定')+(plan.latest?' ・ 最終受領 '+e(plan.latest):''):'')+' ・ 残り '+remaining+'件'}</small>
+      ${plan?.waiting_for.length?`<small class="wait-line">未回答　${e(plan.waiting_for.join('、'))}</small>`:''}
+      ${plan?.notes.length?`<small class="danger">${e(plan.notes.join('。'))}</small>`:''}
       <details><summary>仕事と根拠</summary>
         ${btn('decisions-delivery','判断履歴',d.id,'plain')}
         <small>${e(deliveryOrigin(d))} ・ ${e(deliveryShort(d.id))}</small>
@@ -39,13 +44,15 @@ function deliveryPanel() {
         ${work.map(t=>`<p>${e(t.title)} ・ ${e(states[t.state])}<br><small>${e(deliveryOrigin(t))} ・ ${e(deliveryShort(t.id))}</small>
           ${d.link_evidence?.[t.id]?`<br>関連付けの根拠　${e(d.link_evidence[t.id].evidence)}`:''}</p>`).join('')}
         ${requests.map(c=>`<p>${e(c.counterparty)} / ${e(c.request)}<br><small>${e(deliveryOrigin(c))} ・ ${e(deliveryShort(c.id))}</small></p>`).join('')}
+        ${plan?deadlineConditions(plan):''}
       </details></div>
+      ${plan?badge(deadlineLabels[plan.status],['late','unknown','buffer'].includes(plan.status)):''}
       ${sent?badge('提出済み'):btn('delivery','編集',d.id)+(remaining?'':btn('delivery-submit','提出を確認',d.id))}
     </div>`;
   }
   return `<section><div class="spread"><h2>提出の約束　${pending.length}</h2>${btn('delivery','＋ 提出を追加','','plain')}</div>
-    ${pending.slice(0,3).map(row).join('')||empty('提出先と期限を決めて、仕事と相手待ちをまとめられます。')}
-    ${pending.length>3?`<details><summary>ほかの提出　${pending.length-3}件</summary>${pending.slice(3).map(row).join('')}</details>`:''}
+    ${shown.map(row).join('')||empty('提出先と期限を決めて、仕事と相手待ちをまとめられます。')}
+    ${rest.length?`<details><summary>ほかの提出　${rest.length}件</summary>${rest.map(row).join('')}</details>`:''}
     ${submitted.length?`<details><summary>提出済み　${submitted.length}件</summary>${submitted.map(row).join('')}</details>`:''}
   </section>`;
 }

@@ -75,7 +75,7 @@ def repeated_click_and_keyboard(ledger, browser, shots):
         # The next row slides under the pointer after a completion.
         row(tab, TASKS[0]).locator("[data-do=done]").dblclick(delay=20)
         ready(tab)
-        tab.wait_for_timeout(300)
+        tab.wait_for_timeout(700)
         assert [state(tab, t) for t in TASKS] == ["done"] + ["planned"] * 3
         box = row(tab, TASKS[1]).locator("[data-do=done]").bounding_box()
         for _ in range(2):
@@ -123,8 +123,42 @@ def blocked_tasks_have_no_shortcut(ledger, browser, shots):
         fill(tab, who="田中さん", request="数値の確認", evidence="口頭で依頼")
         submit(tab)
         blocked = row(tab, TASKS[0])
-        expect(blocked).to_contain_text("相手待ち")
+        expect(blocked).to_contain_text("相手待ち　田中さん / 数値の確認")
         expect(blocked.locator("[data-do=done],[data-do=start]")).to_have_count(0)
+        fits(tab, "today-blocked", shots)
+        blocked.locator("[data-do=reply]").click()
+        ready(tab)
+        fill(tab, evidence="電話で回答を確認")
+        submit(tab)
+        expect(blocked.locator("[data-do=done]")).to_be_visible()
+        expect(blocked).not_to_contain_text("相手待ち")
+
+
+def one_place_for_a_submission(ledger, browser, shots):
+    with ledger.screen(browser, "demo") as tab:
+        ledger.attach_demo()
+        panel = tab.locator("#body section").filter(has_text="A社 更新提案")
+        expect(panel).to_have_count(1)
+        for text in ("提出期限", "提出見込み 16:00", "最終受領 15:15", "未回答", "回答待ち"):
+            expect(panel).to_contain_text(text)
+        panel.locator("summary").click()
+        expect(panel.locator("[data-do=promise]")).to_be_visible()
+
+
+def menu_groups(ledger, browser, shots):
+    with ledger.screen(browser) as tab:
+        begin(tab)
+        listed = tab.locator("nav button").evaluate_all("list=>list.map(b=>b.dataset.id)")
+        assert sorted(listed) == sorted(tab.evaluate("Object.keys(pages)")), listed
+        for width, height in ((1280, 800), (1280, 720), (1000, 700), (800, 700), (390, 844)):
+            tab.set_viewport_size({"width": width, "height": height})
+            for button in tab.locator("nav button").all():
+                box = button.bounding_box()
+                assert box["x"] >= 0 and box["x"] + box["width"] <= width, (width, box)
+                assert box["y"] + box["height"] <= height, (width, height, box)
+            if width > 920:
+                quit_box = tab.locator("aside [data-do=quit]").bounding_box()
+                assert quit_box["y"] + quit_box["height"] <= height, (width, height, quit_box)
 
 
 def history_and_reload(ledger, browser, shots):
@@ -201,7 +235,8 @@ def narrow(ledger, browser, shots):
         fits(tab, "today-narrow", shots)
 
 
-CASES = [one_step_and_undo, repeated_click_and_keyboard, blocked_tasks_have_no_shortcut, history_and_reload, unsaved_text, narrow]
+CASES = [one_step_and_undo, repeated_click_and_keyboard, blocked_tasks_have_no_shortcut,
+         one_place_for_a_submission, menu_groups, history_and_reload, unsaved_text, narrow]
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

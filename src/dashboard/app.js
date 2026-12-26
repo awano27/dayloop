@@ -37,6 +37,7 @@ function dueText(date) {
 const dateLabel = date => new Date(date+'T12:00:00').toLocaleDateString('ja-JP',{year:'numeric',month:'long',day:'numeric',weekday:'short'});
 const localInput = date => new Date(date.getTime()-date.getTimezoneOffset()*60000).toISOString().slice(0,16);
 const newId = () => crypto.randomUUID();
+const navGroups = [['毎日',['today','inbox','wait','forecast']],['記録',['report','retro','decisions']],['AI・設定',['jobs','rules','settings']]];
 const isPage = id => Object.hasOwn(pages,id);
 let data, page=isPage(history.state?.page)?history.state.page:'today', busy=false, refreshing=false, toastTimer, submitDialog, reviewDate;
 let opener, dialogBack, afterCloseFocus;
@@ -216,8 +217,8 @@ async function refresh(auto=false) {
   $('refresh').innerHTML=icon('refresh');
   const counts={inbox:data.candidates.length,wait:due().length+updates().length,
     jobs:Object.values(data.brief.jobs).filter(j=>jobForReview(j)||['returned','failed'].includes(j.state)).length};
-  const navHTML=Object.entries(pages).map(([k,v])=>
-    `<button data-do="page" data-id="${k}" ${page===k?'aria-current="page"':''}>${icon(k)}${v}${counts[k]?`<b>${counts[k]}</b>`:''}</button>`).join('');
+  const navHTML=navGroups.map(([name,ids])=>`<div role="group" aria-label="${name}"><small aria-hidden="true">${name}</small>${ids.map(k=>
+    `<button data-do="page" data-id="${k}" ${page===k?'aria-current="page"':''}>${icon(k)}${pages[k]}${counts[k]?`<b>${counts[k]}</b>`:''}</button>`).join('')}</div>`).join('');
   $('connection').innerHTML=`<span class="dot"></span>${data.demo?'デモモード':data.privacy.ai_endpoint?'AI 支援あり':data.privacy.sources.length?'業務連携あり':'ローカルのみ'}`;
   document.title=`${pages[page]} — Dayloop`;
   let body;
@@ -245,20 +246,27 @@ const taskMeta = t => [t.estimate_min?`${t.estimate_min}分`:'見積なし',
   t.due?dueText(t.due):'',
   data.portfolio.requested_at[t.id]?'回答希望 '+fmt(data.portfolio.requested_at[t.id]):'',
   t.carried_count?`持ち越し ${t.carried_count}回`:'', t.state_reason].filter(Boolean).join('　');
+function waitLine(link) {
+  const missing=link.missing_items?.length?`（未回答 ${link.missing_items.join('、')}）`:'';
+  return `<small class="wait-line">相手待ち　${e(link.counterparty)} / ${e(link.request)}${e(missing)}${link.next_check?` ・ 確認 ${e(fmt(link.next_check))}`:''}</small>`;
+}
 function taskItem(t) {
   const open=isOpen(t), waiting=open && isBlocked(t);
   const job=data.brief.jobs[t.id];
   const paused=data.resumes.items.some(r=>r.id===t.id);
   const dependent=data.capacity.dependency_notes[t.id];
+  const links=waiting?data.blockers[t.id]||[]:[];
   const ready=open&&!waiting&&!dependent&&!job;
   const startable=ready&&!paused&&t.state==='planned'&&data.capacity.calendar_status!=='off';
   const answered=data.brief.checks[t.id]?.answered;
   return `<div class="item task ${t.state==='done'?'done':''}">
     ${ready?`<button type="button" class="check" data-do="done" data-id="${e(t.id)}" aria-label="「${e(t.title)}」を完了にする" title="完了にする">${icon('check')}</button>`:
-      `<span class="check" aria-hidden="true">${t.state==='done'?icon('check'):''}</span>`}
-    <div class="title"><strong>${e(t.title)}</strong><small class="${open && t.due && t.due<data.date?'danger':''}">${e(taskMeta(t))}</small></div>
-    ${job?btn('jobs-open','AI依頼 ・ '+jobStates[job.state],job.id,'plain'):startable&&!answered?'':badge(waiting?'相手待ち':dependent?'先行作業あり':paused?'中断中':answered?'日中確認済み':states[t.state],waiting||!!dependent)}
+      `<span class="check${open?' held':''}" aria-hidden="true">${t.state==='done'?icon('check'):open?icon(job?'jobs':'wait'):''}</span>`}
+    <div class="title"><strong>${e(t.title)}</strong><small class="${open && t.due && t.due<data.date?'danger':''}">${e(taskMeta(t))}</small>
+      ${links.map(waitLine).join('')}${open&&dependent?`<small class="wait-line">${e(dependent)}</small>`:''}</div>
+    ${job?btn('jobs-open','AI依頼 ・ '+jobStates[job.state],job.id,'plain'):links.length||startable&&!answered?'':badge(waiting?'相手待ち':dependent?'先行作業あり':paused?'中断中':answered?'日中確認済み':states[t.state],waiting||!!dependent)}
     ${startable?btn('start','開始',t.id):''}
+    ${links.length===1?btn('reply','返答あり',links[0].id):links.length?btn('page','返答を確認','wait'):''}
     ${open&&t.state==='in_progress'&&!waiting&&!dependent?clockButton(t):''}
     ${open?btn('edit-task','操作',t.id):
       (replyDrafts.has(t.id)?btn('reply-open','返信案を開く',t.id):'')+
@@ -355,7 +363,7 @@ function todayPage() {
       ${first?'':todayEntry(false)}
       ${ts.map(taskItem).join('')||empty('まだタスクがありません。')}
       <footer>${btn('page','未計画を見る','inbox','plain')}${closed()&&!checks?'':btn('closure','終業前の確認',data.date)}</footer>
-    </section>${deadlinePanel()}${deliveryPanel()}</div>
+    </section>${deliveryPanel()}</div>
     <div class="column">
     ${data.demo?'<div class="alert">デモモード　15時の計画で試せます。サンプル専用の一時フォルダを使い、外部連携は無効です。</div>':!data.initialized?`<div class="alert spread">外部連携はオフです。このまま手入力で使えます。${btn('page','利用方法を選ぶ','settings','plain')}</div>`:''}
     <section><div class="spread"><h2>今日の進捗</h2><small>完了</small></div>
