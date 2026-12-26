@@ -109,6 +109,7 @@ fn deliveries(store: &Store, entries: &mut Vec<Entry>) -> Result<()> {
         let label = match action.as_str() {
             "create" => "提出を登録",
             "submit" => "提出を確認",
+            "follow_up" => "次の提出確認を記録",
             "link" => "仕事を関連付け",
             _ if change => "提出期限を変更",
             _ => "提出条件を更新",

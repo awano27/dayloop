@@ -594,6 +594,89 @@ fn old_reply_without_explicit_schedule_preserves_newer_manual_schedule() {
 }
 
 #[test]
+fn monitor_reports_only_recent_polling_on_the_same_ledger_and_method() {
+    use dayloop::reminders::{reserve,snooze,status,tick,watch_tick};
+    let h=Home::new();
+    let store=h.store();
+    let c=register(&store,"monitor",json!({}));
+    let now=chrono::DateTime::parse_from_rfc3339("2099-01-05T12:00:00+09:00").unwrap().to_utc();
+    let minute=chrono::Duration::minutes(1);
+    let state=|t| status(&store,"file",t).unwrap()["state"].clone();
+    assert_eq!(state(now),"unknown");
+    let args=json!({"id":c["id"],"expected_revision":c["revision"],"expected_next_check":c["next_check"],"expected_notice":null});
+    let saved=reserve(&store,&args,"file",now).unwrap();
+    assert_eq!(saved["monitor"]["state"],"unknown");
+    assert!(reserve(&store,&args,"file",now+minute).is_err());
+    assert_eq!(tick(&store,"file",now+minute).unwrap(),0);
+    assert_eq!(state(now+minute),"unknown");
+    assert_eq!(watch_tick(&store,"file",now+minute*2).unwrap(),0);
+    assert_eq!(state(now+minute),"unknown");
+    assert_eq!(state(now+minute*4),"running");
+    assert_eq!(status(&store,"toast",now+minute*3).unwrap()["state"],"unknown");
+    assert_eq!(state(now+minute*4+chrono::Duration::seconds(1)),"unknown");
+    assert_eq!(status(&store,"none",now+minute*3).unwrap()["state"],"disabled");
+    std::env::set_var("DAYLOOP_HOME",h.dir.join("other"));
+    assert_eq!(status(&Store::open().unwrap(),"file",now+minute*3).unwrap()["state"],"unknown");
+    std::env::set_var("DAYLOOP_HOME",&h.dir);
+    assert_eq!(watch_tick(&store,"file",now+minute*29).unwrap(),0);
+    assert!(!dayloop::paths::notify_file_path().exists());
+    assert_eq!(watch_tick(&h.store(),"file",now+minute*30).unwrap(),1);
+    assert_eq!(watch_tick(&store,"file",now+minute*31).unwrap(),0);
+    let mut again=args.clone();
+    again["expected_notice"]=status(&store,"file",now+minute*31).unwrap()["requests"][c["id"].as_str().unwrap()].clone();
+    assert_eq!(reserve(&store,&again,"file",now+minute*31).unwrap()["monitor"]["state"],"running");
+    snooze(&store,None,60,now+minute*32).unwrap();
+    assert_eq!(state(now+minute*33),"paused");
+    assert_eq!(watch_tick(&store,"file",now+minute*62).unwrap(),0);
+    assert_eq!(watch_tick(&store,"none",now+minute*92).unwrap(),0);
+    assert_eq!(state(now+minute*92),"unknown");
+    assert_eq!(watch_tick(&h.store(),"file",now+minute*100).unwrap(),1);
+    assert_eq!(watch_tick(&h.store(),"file",now+minute*101).unwrap(),0);
+    assert_eq!(std::fs::read_to_string(dayloop::paths::notify_file_path()).unwrap().lines().count(),2);
+    let current=&dayloop::tools::dispatch(&store,"get_today",&json!({"date":"2099-01-05"}))["commitments"];
+    assert_eq!(current[0]["next_check"],c["next_check"]);
+    assert_eq!(current[0]["reply_due"],c["reply_due"]);
+    assert_eq!(current[0]["revision"],c["revision"]);
+}
+
+#[test]
+fn a_rejected_delivery_write_never_touches_the_notification_sink() {
+    let h=Home::new();
+    let s=h.store();
+    register(&s,"rejected-notice",json!({}));
+    let now=chrono::DateTime::parse_from_rfc3339("2099-01-05T12:00:00+09:00").unwrap().to_utc();
+    let db=rusqlite::Connection::open(h.dir.join("dayloop.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_reminder BEFORE INSERT ON reminder_delivery
+        BEGIN SELECT RAISE(ABORT,'simulated failure'); END;").unwrap();
+    assert!(dayloop::reminders::watch_tick(&s,"file",now).is_err());
+    assert!(!dayloop::paths::notify_file_path().exists());
+    db.execute_batch("DROP TRIGGER fail_reminder;").unwrap();
+    assert_eq!(dayloop::reminders::watch_tick(&s,"file",now).unwrap(),1);
+    assert_eq!(dayloop::reminders::watch_tick(&h.store(),"file",now).unwrap(),0);
+    assert_eq!(std::fs::read_to_string(dayloop::paths::notify_file_path()).unwrap().lines().count(),1);
+}
+
+#[test]
+fn simultaneous_pollers_deliver_a_due_appointment_once() {
+    use dayloop::reminders::watch_tick;
+    let h=Home::new();
+    let store=h.store();
+    register(&store,"parallel-monitor",json!({}));
+    let now=chrono::DateTime::parse_from_rfc3339("2099-01-05T12:00:00+09:00").unwrap().to_utc();
+    let gate=std::sync::Arc::new(std::sync::Barrier::new(2));
+    let threads:Vec<_>=(0..2).map(|_|{
+        let gate=gate.clone();
+        std::thread::spawn(move||{
+            let s=Store::open().unwrap();
+            gate.wait();
+            watch_tick(&s,"file",now).unwrap()
+        })
+    }).collect();
+    assert_eq!(threads.into_iter().map(|t| t.join().unwrap()).sum::<usize>(),1);
+    assert_eq!(std::fs::read_to_string(dayloop::paths::notify_file_path()).unwrap().lines().count(),1);
+}
+
+#[test]
 fn reminder_boundary_restart_sleep_snooze_and_reschedule() {
     use dayloop::reminders::{snooze, tick};
     let h = Home::new();
@@ -636,7 +719,8 @@ fn failed_reminder_retries_and_settled_promises_are_quiet() {
         .to_utc();
     let path = dayloop::paths::notify_file_path();
     std::fs::create_dir(&path).unwrap();
-    assert!(dayloop::reminders::tick(&s, "file", now).is_err());
+    assert!(dayloop::reminders::watch_tick(&s, "file", now).is_err());
+    assert_eq!(dayloop::reminders::status(&s,"file",now).unwrap()["state"],"unknown");
     std::fs::remove_dir(path).unwrap();
     assert_eq!(dayloop::reminders::tick(&s, "file", now).unwrap(), 1);
     dayloop::reminders::snooze(&s, c["id"].as_str(), 0, now).unwrap();

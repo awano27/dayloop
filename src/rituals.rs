@@ -10,7 +10,7 @@ use crate::engine::Question;
 use crate::graph;
 use crate::model::{State, Task};
 use crate::store::{CarryBlocked, Store, CANDIDATE_STALE_DAYS, MAX_CARRY};
-use crate::util::{days_since, hhmm, next_workday, parse_date, short};
+use crate::util::{days_since, hhmm, parse_date, short};
 
 pub struct Ui {
     interactive: bool,
@@ -314,7 +314,8 @@ pub fn print_day(store: &Store, date: &str) -> Result<()> {
 
 /// Resolve one task that must leave the open state. Returns false if left undecided.
 fn carry_flow(store: &Store, ui: &Ui, t: &Task, date: &str) -> Result<bool> {
-    let to = next_workday(date)?;
+    let to = crate::work::carry::default_target(store, date)?;
+    println!("  持ち越し先　{to}");
     if t.carried_count >= MAX_CARRY {
         println!(
             "  「{}」は既に {} 回持ち越されています。",
@@ -473,7 +474,7 @@ pub fn close_ritual(store: &Store, ui: &Ui, date: &str) -> Result<Outcome> {
     for t in open {
         if jobs.contains_key(&t.id) {
             if t.carried_count >= MAX_CARRY {
-                resolve_blocked(store,ui,&t,&next_workday(date)?)?;
+                resolve_blocked(store,ui,&t,&crate::work::carry::default_target(store, date)?)?;
             } else {
                 let q=Question::job_pending(&t);
                 if ui.choose(&q.question,&option_labels(&q))==Some(1) {
@@ -780,7 +781,7 @@ pub fn retro_ritual(store: &Store, ui: &Ui, date: &str) -> Result<Outcome> {
     for t in blocked {
         println!();
         println!("   {}  {}{}", short(&t.id), t.title, meta(&t));
-        let to = next_workday(t.plan_date.as_deref().unwrap_or(date))?;
+        let to = crate::work::carry::default_target(store, t.plan_date.as_deref().unwrap_or(date))?;
         if !resolve_blocked(store, ui, &t, &to)? {
             pending += 1;
         }

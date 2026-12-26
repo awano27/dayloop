@@ -1,5 +1,17 @@
 # Dayloop 2.0 の設計と検証記録
 
+> ここにある数値と画面は2.0の検証時点の記録です。回答希望、連続時間、再開、未送信の返信、提出や報告の差分は [2.1の操作比較](dayloop-2.1-validation.md) で再検証しました。
+
+<details>
+<summary>2.0 の「今日」の画面を表示</summary>
+
+<picture>
+  <source media="(max-width: 640px)" srcset="../assets/readme/dayloop2-today-compact.png">
+  <img src="../assets/readme/dayloop2-today.png" width="100%" alt="2.0の検証時点で、納期を待つA社の提案書と追加依頼の比較を表示した画面">
+</picture>
+
+</details>
+
 操作手順は [利用ガイド](dayloop-2.md)、共通のツール名と入力は [MCP 仕様](mcp-clients.md) を参照してください。
 
 ## 検証の前提

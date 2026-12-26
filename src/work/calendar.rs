@@ -82,6 +82,17 @@ fn interval(v: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Manual working hours can open a weekend. A closed journal always wins.
+pub(super) fn unavailable(store: &Store, date: &str, cal: &Value) -> Result<Option<&'static str>> {
+    if store.get_day(date)?.is_some_and(|d| d.closed_at.is_some()) {
+        Ok(Some("closed"))
+    } else if cal["off"] == true || cal["manual_hours"] != true && cal["scheduled_workday"] == false {
+        Ok(Some("off"))
+    } else {
+        Ok(None)
+    }
+}
+
 pub(super) fn edit(store: &Store, v: &Value) -> Result<Value> {
     let date = text(v, "date")?;
     let mut row = record(store, date)?;

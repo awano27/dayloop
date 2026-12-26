@@ -17,7 +17,7 @@ const deliveryById = id => {
   if(!d) throw Error('提出の約束を再表示してください。');
   return d;
 };
-const deliveryOption = d => `<option value="${e(d.id)}">${e(deliveryTitle(d))} ・ ${e(fmt(d.deadline))} ・ ${e(deliveryShort(d.id))}</option>`;
+const deliveryOption = d => `<option value="${e(d.id)}" data-revision="${d.revision}">${e(deliveryTitle(d))} ・ ${e(fmt(d.deadline))} ・ ${e(deliveryShort(d.id))}</option>`;
 
 function deliveryPanel() {
   const pending=openDeliveries();
@@ -105,12 +105,61 @@ function deliveryDialog(id='',taskId='',commitmentId='') {
   };
 }
 
+function submissionPanel(items,ended=false,closeDate='') {
+  if(!items?.length) return '';
+  const now=planningNow();
+  function item(d) {
+    const follow=d.follow_up;
+    const passed=new Date(d.deadline)<now;
+    return `<div class="submit-line">
+      <strong>${e(deliveryTitle(d))}</strong>　${badge(passed?'期限経過':'提出期限',passed)} ${e(fmt(d.deadline))}
+      ${d.remaining.length?`<p>先に確認する仕事　${e(d.remaining.join('、'))}</p>`:''}
+      ${follow?`<p>${new Date(follow.next_check)<=now?'確認時刻です':'次回確認'}　${e(fmt(follow.next_check))} ・ ${e(follow.action)}</p>`:''}
+      <div class="row">${d.remaining.length?'':btn('delivery-submit','提出を確認',d.id,'primary')}
+        ${btn('delivery-check',follow?'確認日時と対応を変更':'あとで確認',d.id)}</div></div>`;
+  }
+  return `<section class="submission-panel" ${closeDate?`data-close-date="${e(closeDate)}"`:'id="pending-submit" tabindex="-1"'}>
+    <div class="eyebrow">${ended?'日誌は保存済み':'作業の完了とは別に確認'}</div>
+    <h2>提出が未確認　${items.length}件</h2>
+    ${item(items[0])}
+    ${items.length>1?`<details><summary>ほかの未確認 ${items.length-1}件</summary>${items.slice(1).map(item).join('')}</details>`:''}
+    ${closeDate?'<small>未確認のままでも日誌を保存できます。翌日以降も「今日」で確認できます。</small>':''}
+  </section>`;
+}
+
+function submissionContext(id) {
+  const panel=$('editor').open?$('fields').querySelector('[data-close-date]'):null;
+  const date=panel?.dataset.closeDate;
+  const back=date?()=>closure(date):null;
+  const d=panel?.checks.find(d=>d.id===id)||deliveryById(id),op_id=newId();
+  async function record(action,fields,message) {
+    const args={id,op_id,expected_revision:d.revision,confirmed:true,...fields};
+    if(!back) return change(action,args,message);
+    await api(action,args);
+    await refresh();
+    await back();
+    notify(message);
+  }
+  return {d,record,back};
+}
+function deliveryCheck(id) {
+  const {d,record,back}=submissionContext(id);
+  const current=d.follow_up;
+  const now=planningNow(),future=current&&new Date(current.next_check)>now;
+  const time=future?new Date(current.next_check):new Date(now.getTime()+30*60000);
+  dialog('未確認のまま次の対応を決める',`<p>${e(deliveryTitle(d))}　期限 ${e(fmt(d.deadline))}</p>
+    ${input('next_check','次に確認する日時',`type="datetime-local" required value="${localInput(time)}"`)}
+    ${input('action','確認すること',`required maxlength="500" placeholder="例　A社の受付控えを確認" value="${e(current?.action)}"`)}
+    <small>「今日」に確認日時と対応を残します。通知や送信は行いません。</small>`,
+    '確認予定を保存',f=>record('work_delivery_check',{next_check:new Date(f.next_check).toISOString(),action:f.action},'提出の確認予定を記録しました'),back);
+}
+
 function deliverySubmit(id) {
-  const d=deliveryById(id),op_id=newId();
+  const {d,record,back}=submissionContext(id);
   dialog('提出したことを確認',`<p>${e(deliveryTitle(d))}</p><p>提出期限　${e(fmt(d.deadline))}</p>
     <p>相手に提出した後で記録してください。ここから送信はしません。</p>
     ${input('evidence','提出を確認した根拠','required maxlength="500" placeholder="例　送信済みメールを確認"')}`,
-    '提出済みと記録',f=>change('work_submit',{id,op_id,expected_revision:d.revision,confirmed:true,evidence:f.evidence},'提出済みと記録しました'));
+    '提出済みと記録',f=>record('work_submit',{evidence:f.evidence},'提出済みと記録しました'),back);
 }
 
 function deliverySelect() {

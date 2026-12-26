@@ -63,7 +63,9 @@ pub(crate) fn boundary(day: NaiveDate, time: &str, end: bool) -> Option<i64> {
     } else if let Ok(time) = NaiveTime::parse_from_str(time, "%H:%M") {
         day.and_time(time)
     } else {
-        NaiveDateTime::parse_from_str(time, "%Y-%m-%dT%H:%M:%S").ok()?
+        NaiveDateTime::parse_from_str(time, "%Y-%m-%dT%H:%M:%S")
+            .or_else(|_| NaiveDateTime::parse_from_str(time, "%Y-%m-%dT%H:%M"))
+            .ok()?
     };
     Some(
         (dt.date() - day).num_days() * 1440

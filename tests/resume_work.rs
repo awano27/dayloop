@@ -346,7 +346,11 @@ fn the_note_follows_a_single_carry_without_touching_the_closed_day() {
     let review = call(&s, "work_accept", acceptance(&s, &request(&id)));
     call(&s, "finish_task", json!({"id":review["task"]["id"]}));
     let parent = paused(&s, &id);
-    let child = s.carry_over(&id, "no_time", "2099-01-06", None).unwrap();
+    let choices = call(&s, "work_carry_preview", json!({"id":id}));
+    assert_eq!(choices["next"]["date"], "2099-01-06");
+    let carried = write(&s, "work_carry", json!({"id":id,"to":"2099-01-06",
+        "reason":"no_time","revision":choices["next"]["revision"]}));
+    let child = s.get_task(carried["task"]["id"].as_str().unwrap()).unwrap();
     assert!(s.close_day_with_journal(DAY).unwrap().closed);
     let path = home.path.join("days").join(format!("{DAY}.md"));
     let before = std::fs::read(&path).unwrap();

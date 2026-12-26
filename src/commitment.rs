@@ -1057,6 +1057,14 @@ pub fn dispatch(store: &Store, name: &str, args: &Value) -> Result<Value> {
             }
             return Ok(serde_json::from_str(&r)?);
         }
+        if op.starts_with("entry-") {
+            let used: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM work_operations WHERE op_id=?1)",
+                [op],
+                |r| r.get(0),
+            )?;
+            ensure!(!used, "仕事として登録済みです。元の入力に戻り、同じ内容で再試行してください");
+        }
         let result = match name {
             "commitment_register" => {
                 strict(

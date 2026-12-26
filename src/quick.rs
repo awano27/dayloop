@@ -137,6 +137,69 @@ fn estimate(text: &str) -> Result<i64> {
     Ok(n * multiplier)
 }
 
+// Parse only bounded deadline phrases. A clock next to an event or a duration
+// alone is not a promise. Never roll a past clock into another day.
+fn task_deadline(s: &str, now: DateTime<Local>) -> Option<(String, Value)> {
+    let today = now.date_naive();
+    let (before, after) = s.split_once("まで").or_else(|| {
+        let (_, tail, _) = parse_day(s, today)?;
+        let end = tail.trim_start_matches(['の',' ']).strip_prefix("午前中")?;
+        Some((&s[..s.len()-end.len()], end))
+    })?;
+    let rest = after.strip_prefix('に').unwrap_or(after).trim_start_matches(['、',' ']);
+    let mut token = before.trim();
+    let mut title = rest.to_string();
+    if rest.is_empty() && !parse_day(token,today).is_some_and(|(_,tail,_)| {
+        let tail=tail.trim_start_matches(['の',' ']);
+        tail.is_empty() || tail=="午前中" || time(tail).is_ok()
+    }) && time(token).is_err() {
+        let (head, tail) = token.rsplit_once([' ', '、'])?;
+        title = head.trim().to_string();
+        token = tail;
+        if let Some((name, day)) = head.trim().rsplit_once([' ', '、']) {
+            if parse_day(day,today).is_some_and(|(_,suffix,_)|suffix.trim_matches('の').is_empty()) {
+                token = before[name.len()..].trim_start_matches([' ', '、']);
+                title = name.to_owned();
+            }
+        }
+    }
+    let parsed = parse_day(token, today);
+    let (day, tail, _) = parsed.unwrap_or((today, token, false));
+    let clock = tail.trim_start_matches(['の',' ','T']);
+    let mut draft = json!({"due":day.to_string()});
+    let ambiguous = rest.contains("まで") || token.matches('時').count()>1 ||
+        token.matches(':').count()>1 || token.contains('か') || token.contains('〜') ||
+        token.contains('～') || token.contains("または");
+    if clock.is_empty() && parsed.is_some() && !ambiguous {
+        return Some((title,draft));
+    }
+    if !clock.contains('時') && !clock.contains(':') && !clock.contains("午前中") && !ambiguous {
+        return None;
+    }
+    if ambiguous {
+        // Keep all possible subjects and conditions visible for correction.
+        return Some((s.to_owned(),json!({"due":null,"timing_note":"期限の候補が複数あります。回答希望を1つ指定してください。"})));
+    }
+    if clock == "午前中" {
+        draft["timing_note"]=json!(format!("{day} の午前中（正午までの範囲）。回答希望の時刻を指定してください。"));
+    } else if let Ok(at) = time(clock) {
+        let dt = day.and_time(at);
+        if dt.and_local_timezone(Local).single().is_none() {
+            draft["timing_note"]=json!("現地時刻を一意に特定できません。回答希望を確認してください。");
+        } else {
+            draft["requested_at"]=json!(dt.format("%Y-%m-%dT%H:%M").to_string());
+            if dt<=now.naive_local() {
+                draft["timing_note"]=json!("回答希望を過ぎています。時刻を相談し、確認した日時に直してください。");
+            } else if day!=today {
+                draft["timing_note"]=json!(format!("回答希望は {day} です。今日の作業でよいか確認してください。"));
+            }
+        }
+    } else {
+        return Some((s.to_owned(),json!({"due":null,"timing_note":"回答希望の日時を読み取れません。原文を確認してください。"})));
+    }
+    Some((title,draft))
+}
+
 pub fn parse(text: &str, now: DateTime<Local>) -> Result<Value> {
     let raw = normalize(text);
     let s = raw.trim_end_matches(['。', ' ']);
@@ -215,16 +278,6 @@ pub fn parse(text: &str, now: DateTime<Local>) -> Result<Value> {
     let mut title = s;
     let mut due = None;
     let mut minutes = None;
-    if let Some((day, rest, _)) = parse_day(title, now.date_naive()) {
-        if let Some(rest) = rest
-            .strip_prefix("までに")
-            .or_else(|| rest.strip_prefix("まで"))
-            .or_else(|| rest.strip_prefix(' '))
-        {
-            due = Some(day.to_string());
-            title = rest.trim_start_matches(['、', ' ']);
-        }
-    }
     // Only consume separate suffixes; a number inside a title stays in the title.
     for _ in 0..2 {
         let Some((head, tail)) = title.rsplit_once([' ', '、']) else {
@@ -241,10 +294,9 @@ pub fn parse(text: &str, now: DateTime<Local>) -> Result<Value> {
             }
             ensure!(minutes.is_none(), "見積を1つだけ指定してください");
             minutes = Some(estimate(token)?);
-        } else if let Some(day) = tail
-            .strip_suffix("まで")
-            .or_else(|| tail.strip_prefix("期限"))
-        {
+        } else if let Some(day) = tail.strip_prefix("期限").or_else(|| {
+            tail.strip_suffix("まで").filter(|d| date(d, now.date_naive()).is_ok())
+        }) {
             ensure!(due.is_none(), "期限を1つだけ指定してください");
             due = Some(date(day, now.date_naive())?);
         } else {
@@ -252,8 +304,29 @@ pub fn parse(text: &str, now: DateTime<Local>) -> Result<Value> {
         }
         title = head.trim_end();
     }
-    ensure!(!title.trim().is_empty(), "仕事の名前を入力してください");
-    Ok(json!({"kind":"task","title":title,"due":due,"estimate_min":minutes}))
+    let mut draft = json!({"due":due});
+    let mut name = title.to_owned();
+    if let Some((cleaned, mut fields)) = task_deadline(title,now) {
+        if due.is_some() {
+            fields=json!({"due":null,"timing_note":"期限の候補が複数あります。日時を指定してください。"});
+        }
+        draft=fields;
+        name=cleaned;
+    } else if let Some((day, rest, _)) = parse_day(title, now.date_naive()) {
+        if let Some(rest)=rest.strip_prefix(' ') {
+            ensure!(due.is_none(), "期限を1つだけ指定してください");
+            draft["due"]=json!(day.to_string());
+            name=rest.trim().to_owned();
+        }
+    }
+    ensure!(!name.trim().is_empty(), "仕事の名前を入力してください");
+    draft["kind"]=json!("task");
+    draft["title"]=json!(name);
+    draft["estimate_min"]=json!(minutes);
+    if draft.get("timing_note").is_some() || draft.get("requested_at").is_some() {
+        draft["original"]=json!(text.trim());
+    }
+    Ok(draft)
 }
 
 #[cfg(test)]
@@ -282,6 +355,42 @@ mod tests {
             "今度の水曜日",
         ] {
             assert!(datetime(s, now()).is_err(), "{s}");
+        }
+    }
+    #[test]
+    fn task_deadlines_keep_dates_clocks_and_uncertainty_separate() {
+        let now = Local.with_ymd_and_hms(2026,12,26,15,0,0).unwrap();
+        for (phrase,at) in [
+            ("今日15時10分までに", "2026-12-26T15:10"),
+            ("本日 １５：１０までに", "2026-12-26T15:10"),
+            ("金曜日の17時まで", "2027-01-01T17:00"),
+            ("午後4時までに", "2026-12-26T16:00"),
+            ("明日9時までに", "2026-12-27T09:00"),
+            ("今日14時までに", "2026-12-26T14:00"),
+        ] {
+            let raw=format!("{phrase}契約書をレビューする 30分");
+            let d=parse(&raw,now).unwrap();
+            assert_eq!(d["original"],raw);
+            assert_eq!(d["title"],"契約書をレビューする");
+            assert_eq!(d["due"],&at[..10]);
+            assert_eq!(d["requested_at"],at);
+            assert_eq!(d["estimate_min"],30);
+            assert_eq!(d["timing_note"].is_string(), !at.starts_with("2026-12-26") || at.ends_with("14:00"));
+        }
+        for s in ["15時の会議 15分","見積書を確認する 15分"] {
+            let draft=parse(s,now).unwrap();
+            assert!(draft["requested_at"].is_null() && draft["due"].is_null());
+        }
+        let dated=parse("確認する 明日 15:10まで 30分",now).unwrap();
+        assert_eq!(dated["requested_at"],"2026-12-27T15:10");
+        assert_eq!(dated["title"],"確認する");
+        for s in ["明日までに 20分","今日15時までに 30分","明日 午前中に 20分"] {
+            assert!(parse(s,now).is_err(),"{s}");
+        }
+        for s in ["明日午前中に見積書を確認する 20分","今日15時か16時までに回答 30分","今日25時までに回答 30分","今日16時までに確認、明日17時までに回答 30分"] {
+            let d = parse(s,now).unwrap();
+            assert!(d["timing_note"].is_string() && d["requested_at"].is_null(),"{d}");
+            assert_eq!(d["original"],s);
         }
     }
     #[test]

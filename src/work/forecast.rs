@@ -103,12 +103,8 @@ impl Horizon {
         let cal = calendar::view(store, &key)?;
         let agenda = schedule::load(store, &key, now)?;
         let p = &agenda.template;
-        let status = if store.get_day(&key)?.is_some_and(|d| d.closed_at.is_some()) {
-            "closed"
-        } else if cal["off"] == true
-            || cal["manual_hours"] != true && cal["scheduled_workday"] == false
-        {
-            "off"
+        let status = if let Some(status) = calendar::unavailable(store, &key, &cal)? {
+            status
         } else if p.invalid_events > 0 {
             "invalid"
         } else {

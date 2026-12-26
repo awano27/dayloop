@@ -58,6 +58,8 @@ fn handle(store: &Store, action: &str, args: &Value) -> Result<Value> {
             Ok(json!({"saved":true}))
         }
         "history" => Ok(json!(privacy::history()?)),
+        "reminder_status" => store.read_snapshot(||reminders::status(store,&crate::config::load().notify.method,chrono::Utc::now())),
+        "reserve_reminder" => reminders::reserve(store,args,&crate::config::load().notify.method,chrono::Utc::now()),
         "sync" => {
             if crate::demo::active() {
                 bail!("デモでは取込を実行できません");
@@ -72,7 +74,10 @@ fn handle(store: &Store, action: &str, args: &Value) -> Result<Value> {
                 .as_u64()
                 .and_then(|n| u32::try_from(n).ok())
                 .context("分数が必要です")?;
-            let until = reminders::snooze(store, args["id"].as_str(), minutes, chrono::Utc::now())?;
+            if !args["id"].is_null() {
+                bail!("再通知は依頼を開いて予約してください");
+            }
+            let until = reminders::snooze(store, None, minutes, chrono::Utc::now())?;
             Ok(json!({"until":until}))
         }
         "closure" => engine::close_view(store, &util::resolve_date(args["date"].as_str())?),
@@ -84,9 +89,10 @@ fn handle(store: &Store, action: &str, args: &Value) -> Result<Value> {
             let status = store.close_day_with_journal(&date)?;
             engine::close_status_view(store, &date, &status)
         }
-        "work_portfolio" | "work_delivery" | "work_suggest" | "work_link" | "work_submit"
+        "work_entry" | "work_portfolio" | "work_delivery" | "work_suggest" | "work_link" | "work_submit"
+        | "work_delivery_check" | "work_carry_preview" | "work_carry"
         | "work_day" | "work_calendar"
-        | "work_compare" | "work_accept"
+        | "work_compare" | "work_accept" | "work_reply_record"
         | "work_brief" | "work_check"
         | "work_resumes" | "work_resume"
         | "work_forecast" | "work_advance" | "work_dependency" | "work_dependencies"

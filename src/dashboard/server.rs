@@ -147,10 +147,12 @@ fn parse(bytes: &[u8], session: &Session) -> Result<Option<Request>, &'static st
                 "\n",include_str!("report.css"),"\n",include_str!("insights.css"),"\n",include_str!("decisions.css"),
                 "\n",include_str!("jobs.css"))),
             "/app.js" => Request::Asset("text/javascript", concat!(
-                include_str!("app.js"), "\n", include_str!("deliveries.js"), "\n",
+                include_str!("app.js"), "\n", include_str!("entry.js"), "\n", include_str!("carry.js"), "\n",
+                include_str!("replies.js"), "\n", include_str!("deliveries.js"), "\n",
                 include_str!("requirements.js"), "\n", include_str!("calendar.js"), "\n",
                 include_str!("impact.js"), "\n", include_str!("brief.js"), "\n",
-                include_str!("resume.js"), "\n", include_str!("forecast.js"), "\n", include_str!("report.js"),
+                include_str!("resume.js"), "\n", include_str!("forecast.js"), "\n",
+                include_str!("report_changes.js"), "\n", include_str!("report.js"),
                 "\n",include_str!("insights.js"), "\n",include_str!("timing.js"), "\n", include_str!("decisions.js"),
                 "\n", include_str!("jobs.js")
             )),
@@ -269,7 +271,7 @@ fn serve(
                     }
                     // Refreshes explicitly requested by the person count.
                     // Polling from an abandoned tab must not renew a session.
-                    let user_action = api.action != "snapshot";
+                    let user_action = !matches!(api.action.as_str(), "snapshot" | "reminder_status");
                     let output = dispatch(api).unwrap_or_else(|e| json!({"error":e.to_string()}));
                     let _ = reply(stream, "200 OK", JSON, &output.to_string());
                     if user_action {

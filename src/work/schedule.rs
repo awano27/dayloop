@@ -35,6 +35,7 @@ pub(crate) struct Job {
     pub release: Option<i64>,
     pub continuous: bool,
     pub cutoff: Option<i64>,
+    pub requested: Option<i64>,
     pub tentative: bool,
     pub ai_wait: bool,
     pub predecessors: Vec<String>,
@@ -134,6 +135,14 @@ pub(crate) fn cutoff(date: NaiveDate, d: &Value) -> Result<i64> {
 }
 
 pub(crate) fn load(store: &Store, date: &str, at: NaiveDateTime) -> Result<Agenda> {
+    moving(store, date, at, None, None)
+}
+
+/// Preview a moved job without writing a temporary task. Omit the original
+/// from implicit due work too, or an overdue job consumes capacity twice.
+pub(super) fn moving(
+    store: &Store, date: &str, at: NaiveDateTime, omit: Option<&str>, incoming: Option<Task>,
+) -> Result<Agenda> {
     let day = util::parse_date(date)?;
     let (mut template, mut free) = day_window(store, date, at)?;
     let blockers = commitment::blockers(store)?;
@@ -144,19 +153,23 @@ pub(crate) fn load(store: &Store, date: &str, at: NaiveDateTime) -> Result<Agend
         .filter(|d| d["status"] == "open")
         .collect();
     let mut tasks = order::day_tasks(store, date)?;
+    tasks.retain(|t| Some(t.id.as_str()) != omit);
+    tasks.extend(incoming);
+    let requests = entry::requests(store)?;
     // Unscheduled follow-up work due today must remain visible after an
     // overnight wait. It is tentative and never moves into the day by itself.
     for t in store
         .active_tasks()?
         .into_iter()
-        .filter(|t| t.plan_date.as_deref() != Some(date))
+        .filter(|t| t.plan_date.as_deref() != Some(date) && Some(t.id.as_str()) != omit)
     {
-        if t.due.as_deref().is_some_and(|due| due <= date) {
+        let wanted = requests[&t.id].as_str().filter(|at| at.get(..10).is_some_and(|d| d<=date));
+        if t.due.as_deref().is_some_and(|due| due <= date) || wanted.is_some() {
             template.unscheduled_due.push(t.id.clone());
             template.uncertain.push(format!(
-                "「{}」は期限が{}です。作業日が今日の予定に入っていません。",
+                "「{}」は{}です。作業日が今日の予定に入っていません。",
                 t.title,
-                t.due.as_deref().unwrap_or(date)
+                wanted.map_or_else(|| format!("期限が{}",t.due.as_deref().unwrap_or(date)), |at| format!("回答希望が{}",at.replace('T', " ")))
             ));
             tasks.push(t);
         } else if deliveries
@@ -321,11 +334,13 @@ pub(crate) fn load(store: &Store, date: &str, at: NaiveDateTime) -> Result<Agend
             .copied()
             .unwrap_or(linked.is_empty())
             || linked.iter().any(|d| d["continuous"] != false);
+        let requested = requests[&task.id].as_str().and_then(|at| boundary(day,at,false));
         let limit = linked
             .iter()
             .map(|d| cutoff(day, d))
             .collect::<Result<Vec<_>>>()?
             .into_iter()
+            .chain(requested)
             .chain(
                 task.due
                     .as_deref()
@@ -371,6 +386,7 @@ pub(crate) fn load(store: &Store, date: &str, at: NaiveDateTime) -> Result<Agend
             release,
             continuous,
             cutoff: limit,
+            requested,
             tentative,
             predecessors,
             dependency_error,
@@ -593,6 +609,11 @@ impl Agenda {
                 plan.overflow.push(t.id.clone());
                 continue;
             };
+            if let Some(by) = j.requested {
+                if let Some((_,end)) = slots.last().filter(|(_,end)| *end > by) {
+                    plan.uncertain.push(format!("「{}」の回答は希望より{}分超過の見込みです。", t.title, end - by));
+                }
+            }
             for &(a, b) in &slots {
                 subtract(&mut free, (a, b));
                 let s = Slot {

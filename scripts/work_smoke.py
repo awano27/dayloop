@@ -65,8 +65,11 @@ class Ledger:
             assert "#" not in tab.url
             yield tab
             assert not errors and not blocked, (errors, blocked)
-            if tab.locator("#editor").is_visible():
+            for _ in range(8):
+                if not tab.locator("#editor").is_visible():
+                    break
                 tab.keyboard.press("Escape")
+            expect(tab.locator("#editor")).to_be_hidden()
             page(tab, "settings")
             click(tab, "#body [data-do=quit]")
             submit(tab)
@@ -197,7 +200,7 @@ def partial(ledger, browser, shots):
         fits(tab, "02-answer", shots)
         submit(tab)
         page(tab, "today")
-        expect(tab.locator(".progress")).to_contain_text("1件が相手待ち")
+        expect(tab.locator(".progress")).to_contain_text("返答待ちで止まっている作業 1件")
         expect(tab.locator(".focus")).to_contain_text("金額を比較")
         c = json.loads(ledger.cli("commitment","list"))["commitments"][0]
         assert c["missing_items"] == ["納期"] and c["status"] == "waiting"
@@ -213,7 +216,7 @@ def partial(ledger, browser, shots):
         expect(tab.locator("#body")).to_contain_text("返答あり")
         page(tab, "today")
         expect(tab.locator(".progress")).to_contain_text("0 / 2")
-        expect(tab.locator(".progress")).to_contain_text("0件が相手待ち")
+        expect(tab.locator(".progress")).to_contain_text("返答待ちで止まっている作業 0件")
 
 
 def impact(ledger, browser, shots):
@@ -271,6 +274,8 @@ def impact(ledger, browser, shots):
         manual = compare(lambda: click(tab, "#fields [data-do=compare]"))
         assert "別のレビュー依頼" in manual["brief"]["draft"]
         tab.keyboard.press("Escape")
+        expect(tab.locator("#fields [name=title]")).to_have_value("別のレビュー依頼")
+        click(tab, "#fields [data-do=discard-entry]")
         expect(tab.locator("#editor")).not_to_be_visible()
         assert ledger.work("portfolio") == original
 
@@ -285,6 +290,7 @@ def impact(ledger, browser, shots):
         assert options["later"]["end"] == "17:00"
         expect(tab.locator("#impact-result [data-choice=full]")).to_contain_text("15分")
         fits(tab, "03-compare", shots)
+        click(tab, "#impact-inputs > summary")
         if not tab.locator("#hypotheses [name=ready_at]").is_visible():
             click(tab, "#hypotheses summary")
         late = compare(lambda: fill(tab, ready_at="15:30"))
@@ -304,6 +310,7 @@ def impact(ledger, browser, shots):
         tab.set_viewport_size({"width": 360, "height": 800})
         page(tab, "inbox")
         compare(lambda: click(tab, "#body [data-do=compare-candidate]"))
+        click(tab, "#impact-inputs > summary")
         select = tab.locator("#impact-inputs select[name=delivery_id]")
         expect(select).to_have_value("")
         target = original["deliveries"][0]["id"]
@@ -422,6 +429,8 @@ def restart(ledger, browser, shots):
         click(tab, "#fields [data-do=compare]")
         expect(tab.locator("#impact-result [data-choice]")).to_have_count(4)
         tab.keyboard.press("Escape")
+        expect(tab.locator("#fields [name=title]")).to_have_value("追加の確認依頼")
+        click(tab, "#fields [data-do=discard-entry]")
         assert ledger.work("portfolio") == original
         click(tab, edit)
         tab.locator("#task-action").select_option("work_check")
@@ -480,6 +489,7 @@ def resume(ledger, browser, shots):
 
         def pause_on_accept():
             click(tab, "#body [data-do=compare-candidate]")
+            click(tab, "#impact-inputs > summary")
             pause = tab.locator("#pause-enabled")
             expect(pause).not_to_be_checked()
             pause.focus()

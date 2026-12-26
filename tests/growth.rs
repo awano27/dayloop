@@ -202,7 +202,14 @@ fn same_title_carries_without_a_question_then_revise_drops_the_next() {
     assert_eq!(store.get_task(day2).unwrap().state, State::Carried);
     assert!(store.get_task(day2).unwrap().decided_by.unwrap().starts_with("graph:"));
 
-    let day3 = &store.open_tasks_for_day("2026-09-03").unwrap()[0].id.clone();
+    // A learned action with no explicit target follows the same return-day
+    // rule. This fixture also runs after the original September workweek.
+    let destination = dayloop::work::carry::default_target(&store, "2026-09-02").unwrap();
+    assert!(destination.as_str() >= "2026-09-03" && destination >= dayloop::util::today());
+    let resumed = store.open_tasks_for_day(&destination).unwrap();
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0].carried_from.as_deref(), Some(day2.as_str()));
+    let day3 = &resumed[0].id;
     store.revise_task(day3, "drop", Some("not_needed")).unwrap();
     assert_eq!(store.get_task(day3).unwrap().state, State::Dropped);
 

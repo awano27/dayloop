@@ -820,11 +820,21 @@ impl Store {
             if !t.state.is_open() && t.state != State::Backlog {
                 bail!("「{}」は既に {} です", t.title, t.state.label_ja());
             }
+            crate::util::parse_date(to_date)?;
+            if let Some(from) = &t.plan_date {
+                ensure_date_open(&self.conn, from)?;
+                if to_date <= from.as_str() { bail!("元の予定日より後の日を選んでください"); }
+            }
+            if crate::work::calendar::view(self, to_date)?["off"] == true {
+                bail!("{to_date} は休業日です。別の勤務日を選んでください");
+            }
             let code = crate::reason::canonical_code(reason)?;
             let ledger = crate::reason::reason_for_ledger(&code);
             let mut count = t.carried_count;
             let mut due = t.due.clone();
             if let Some(d) = reschedule_due {
+                crate::util::parse_date(d)?;
+                if t.due.as_deref() == Some(d) { bail!("期限を変える場合は別の日を指定してください"); }
                 due = Some(d.to_string());
                 count = 0;
             }
@@ -933,7 +943,7 @@ impl Store {
         let reason = t.proposed_reason_code.clone();
         if to == State::Carried {
             let base = t.plan_date.clone().unwrap_or_else(crate::util::today);
-            let dest = crate::util::next_workday(&base)?;
+            let dest = crate::work::carry::default_target(self, &base)?;
             let r = reason.unwrap_or_else(|| "待ち".to_string());
             self.carry_over_silent(&t.id, &r, &dest, None)?;
         } else {
@@ -1045,14 +1055,19 @@ impl Store {
     }
 
     pub fn accept_candidate(&self, id: &str, plan_date: Option<&str>) -> Result<Task> {
-        self.accept_in(id, plan_date, true)
+        self.accept_in(id, plan_date, true, true)
     }
 
     pub(crate) fn accept_candidate_silent(&self, id: &str, plan_date: Option<&str>) -> Result<Task> {
-        self.accept_in(id, plan_date, false)
+        self.accept_in(id, plan_date, false, true)
     }
 
-    fn accept_in(&self, id: &str, plan_date: Option<&str>, learn: bool) -> Result<Task> {
+    // A confirmed comparison supplies its own title, scope and response time.
+    pub(crate) fn accept_booking(&self, id: &str, date: &str) -> Result<Task> {
+        self.accept_in(id, Some(date), false, false)
+    }
+
+    fn accept_in(&self, id: &str, plan_date: Option<&str>, learn: bool, parse: bool) -> Result<Task> {
         self.write_atomic(|| {
             let c = self.get_candidate(id)?;
             if c.status != "open" {
@@ -1088,7 +1103,7 @@ impl Store {
                     None,
                 )?;
             }
-            Ok(t)
+            if parse { crate::work::entry::from_candidate(self, &c, t) } else { Ok(t) }
         })
     }
 

@@ -66,6 +66,49 @@ fn draft(op: &str) -> Value {
 }
 
 #[test]
+fn unverified_deliveries_follow_the_owner_across_closed_days_without_blocking() {
+    let home=Home::new();
+    let store=Store::open().unwrap();
+    let task=store.add_task("最終確認",Some(DATE),Some(45),"manual",None,Some(DATE)).unwrap();
+    let mut request=draft("check");
+    request["deadline"]=json!(format!("{DATE}T17:00:00+09:00"));
+    request["task_ids"]=json!([task.id]);
+    let d=ok(&store,"work_delivery",&request)["delivery"].clone();
+    let status=dayloop::engine::close_view(&store,DATE).unwrap();
+    assert_eq!(status["pending_count"],1);
+    assert_eq!(status["submission_checks"][0]["remaining"],json!(["最終確認"]));
+    store.transition(&task.id,State::Done,None,None).unwrap();
+    let status=dayloop::engine::close_view(&store,DATE).unwrap();
+    assert_eq!(status["pending_count"],0);
+    assert_eq!(status["submission_checks"][0]["remaining"],json!([]));
+    assert!(store.close_day_with_journal(DATE).unwrap().closed);
+    let path=home.path.join("days").join(format!("{DATE}.md"));
+    let bytes=std::fs::read(&path).unwrap();
+    let tomorrow="2099-01-06";
+    let args=json!({"id":d["id"],"op_id":"next","confirmed":true,"expected_revision":1,
+        "action":"受付票を確認","next_check":"2099-01-06T09:00:00+09:00"});
+    for (key,bad) in [("action",json!(" ")),("next_check",json!("2001-01-01T08:00:00Z")),("confirmed",json!(false))] {
+        let mut invalid=args.clone();
+        invalid[key]=bad;
+        rejected(&store,"work_delivery_check",&invalid);
+    }
+    let later=ok(&store,"work_delivery_check",&args);
+    assert_eq!(ok(&store,"work_delivery_check",&args),later);
+    assert_eq!(later["delivery"]["revision"],2);
+    assert_eq!(later["delivery"]["status"],"open");
+    let reopened=Store::open().unwrap();
+    let checks=dayloop::engine::today_view(&reopened,tomorrow).unwrap()["submission_checks"].clone();
+    assert_eq!(checks[0]["follow_up"]["action"],"受付票を確認");
+    let mut confirm=json!({"id":d["id"],"expected_revision":1,"confirmed":true,"op_id":"confirmed","evidence":"受付票 A"});
+    rejected(&reopened,"work_submit",&confirm);
+    confirm["expected_revision"]=json!(2);
+    let submitted=ok(&reopened,"work_submit",&confirm);
+    assert!(submitted["delivery"]["follow_up"].is_null());
+    assert_eq!(dayloop::engine::today_view(&store,tomorrow).unwrap()["submission_checks"],json!([]));
+    assert_eq!(std::fs::read(path).unwrap(),bytes);
+}
+
+#[test]
 fn linked_inbox_candidates_are_held_for_a_person_even_with_an_old_rejection() {
     struct Unused;
     impl dayloop::jev::Decider for Unused {

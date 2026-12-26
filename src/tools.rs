@@ -35,15 +35,15 @@ pub fn list() -> Vec<Value> {
         tool("get_today", "今日（または指定日）のタスクと Day の状態、未処理候補数、未クローズの過去日を返す。会話の最初に呼ぶ。", obj(&[("date", str_date())], &[])),
         tool("plan_day", "朝に呼ぶ。未クローズ日・候補・未計画・今日の予定と questions を返す。本人に1問ずつ聞き、options の tool と needs で反映してから confirm_plan する。", obj(&[("date", str_date())], &[])),
         tool("confirm_plan", "plan_day の確認事項に回答したあと、最後の確定質問の plan_revision と日付で計画を確定する。未回答や表示後の変更があれば再表示を要求する。", obj(&[("date", str_date()), ("plan_revision", schema("string", "plan_day の確定質問が返した表示内容の版"))], &["plan_revision"])),
-        tool("add_task", "タスクを追加する。backlog=true なら未計画、そうでなければ date（省略時は今日）の予定になる。", obj(&[("title", schema("string", "タスク名")), ("due", schema("string", "期限 YYYY-MM-DD")), ("estimate_min", schema("integer", "見積（分）")), ("date", str_date()), ("backlog", schema("boolean", "未計画に入れる"))], &["title"])),
+        tool("add_task", "タスクを追加する。backlog=true なら未計画、そうでなければ date（省略時は今日）の予定になる。", obj(&[("title", schema("string", "タスク名")), ("due", schema("string", "期限 YYYY-MM-DD")), ("requested_at",schema("string","回答希望（現地 YYYY-MM-DDTHH:MM）")), ("estimate_min", schema("integer", "見積（分）")), ("date", str_date()), ("backlog", schema("boolean", "未計画に入れる"))], &["title"])),
         tool("schedule_task", "未計画のタスクを指定日の予定に入れる。plan_day の backlog 質問への回答。", obj(&[("id", str_id()), ("date", schema("string", "予定日 YYYY-MM-DD"))], &["id", "date"])),
-        tool("start_task", "タスクを進行中にする。未計画なら date（省略時は今日）の予定に入れてから着手する。", obj(&[("id", str_id()), ("date", str_date())], &["id"])),
+        tool("start_task", "タスクを進行中にする。未計画なら date（省略時は今日）の予定に入れてから着手する。", obj(&[("id", str_id()), ("date", str_date()), ("expected_plan_date",schema("string","登録直後の着手用。今日の予定のままか照合"))], &["id"])),
         tool("finish_task", "タスクを完了にする。close_day の「完了」回答。", obj(&[("id", str_id()), ("evidence", schema("string", "完了の根拠（PR URL など）"))], &["id"])),
         tool("continue_waiting", "本人確認後、相手待ちを日誌に記録して未計画に戻す。持ち越し回数は変えない。", obj(&[
             ("id", str_id()), ("expected_links", json!({"type":"array","items":{"type":"object"},"description":"質問にある待ち相手と版番号の一覧をそのまま返す"})),
             ("confirmed", schema("boolean","本人の確認"))], &["id","expected_links","confirmed"])),
         tool("set_not_done", "タスクを未完了にする。reason は空にできない。", obj(&[("id", str_id()), ("reason", schema("string", "未完了の理由"))], &["id", "reason"])),
-        tool("carry_over", "タスクを持ち越す。3回目以降は error=carry_blocked と question を返す（例外にしない）。期限変更は reschedule_due を付ける。", obj(&[("id", str_id()), ("reason", schema("string", "持ち越し理由")), ("to", schema("string", "持ち越し先 YYYY-MM-DD")), ("reschedule_due", schema("string", "新しい期限。付けると持ち越し回数をリセット"))], &["id", "reason"])),
+        tool("carry_over", "移動先省略時は元の日より後、かつ今日以降の最初の勤務日。3回持ち越し済みなら error=carry_blocked と question を返す。期限を変更するときは reschedule_due を付ける。", obj(&[("id", str_id()), ("reason", schema("string", "持ち越し理由")), ("to", schema("string", "持ち越し先 YYYY-MM-DD")), ("reschedule_due", schema("string", "新しい期限。付けると持ち越し回数をリセット"))], &["id", "reason"])),
         tool("drop_task", "タスクを取り下げる。reason は空にできない。", obj(&[("id", str_id()), ("reason", schema("string", "取り下げ理由"))], &["id", "reason"])),
         tool("split_task", "タスクを2つ以上に分割する。元は取り下げ、titles が to（省略時は次の営業日）の予定になる。持ち越し上限の解消に使う。", obj(&[("id", str_id()), ("titles", json!({"type":"array","items":{"type":"string"},"description":"分割後のタイトル（2つ以上）"})), ("reason", schema("string", "分割理由")), ("to", schema("string", "分割先 YYYY-MM-DD"))], &["id", "titles", "reason"])),
         tool("check_in", "昼に呼ぶ。進行中・未着手と questions を返す。本人に1問ずつ聞き、options の tool と needs で反映する。", obj(&[("date", str_date())], &[])),
@@ -154,7 +154,7 @@ fn call(store: &Store, name: &str, args: &Value) -> Result<Value> {
         "review_decision" => crate::learning::review(store, args),
         "followup_draft" => crate::followup::draft(store, &req_str(args, "commitment_id")?),
         "record_reply" => crate::followup::record_reply(store, args),
-        "parse_entry" => crate::quick::parse(&req_str(args, "text")?, chrono::Local::now()),
+        "parse_entry" => crate::quick::parse(&req_str(args, "text")?, crate::demo::planning_instant()?.with_timezone(&chrono::Local)),
         "get_today" => engine::today_view(store, &date_arg(args)?),
         "replan" => Ok(serde_json::to_value(crate::capacity::plan(
             store,
@@ -192,14 +192,18 @@ fn call(store: &Store, name: &str, args: &Value) -> Result<Value> {
             }
             let backlog = opt_bool(args, "backlog");
             let plan = if backlog { None } else { Some(date_arg(args)?) };
-            let t = store.add_task(
+            let t = store.write_atomic(|| {
+                let t = store.add_task(
                 &title,
                 opt_str(args, "due").as_deref(),
                 opt_i64(args, "estimate_min"),
                 "manual",
                 None,
                 plan.as_deref(),
-            )?;
+                )?;
+                crate::work::entry::remember(store, &t.id, opt_str(args, "requested_at").as_deref())?;
+                Ok(t)
+            })?;
             export_task(store, &t)?;
             Ok(serde_json::to_value(t)?)
         }
@@ -213,7 +217,23 @@ fn call(store: &Store, name: &str, args: &Value) -> Result<Value> {
         }
         "start_task" => {
             let id = req_str(args, "id")?;
-            let t = store.start(&id,opt_str(args,"date").as_deref())?;
+            let t = if let Some(expected) = opt_str(args, "expected_plan_date") {
+                store.write_atomic(|| {
+                    let current = store.get_task(&id)?;
+                    if expected != crate::util::today()
+                        || current.plan_date.as_deref() != Some(&expected)
+                        || current.state != crate::model::State::Planned
+                    {
+                        anyhow::bail!("仕事の状態か予定日が変わりました。今日の予定を確認してください。");
+                    }
+                    if crate::work::calendar::view(store, &expected)?["off"] == true {
+                        anyhow::bail!("今日は休業日です。勤務枠を確認してください。");
+                    }
+                    store.start(&id, None)
+                })?
+            } else {
+                store.start(&id,opt_str(args,"date").as_deref())?
+            };
             export_task(store, &t)?;
             Ok(serde_json::to_value(t)?)
         }
@@ -256,7 +276,7 @@ fn call(store: &Store, name: &str, args: &Value) -> Result<Value> {
                     parse_date(&t)?;
                     t
                 }
-                None => next_workday(&base)?,
+                None => crate::work::carry::default_target(store, &base)?,
             };
             if let Some(r) = opt_str(args, "reschedule_due") {
                 parse_date(&r)?;

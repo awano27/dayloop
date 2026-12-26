@@ -3,8 +3,10 @@
 //! commit together while the SQLite writer lock is held.
 pub(crate) mod brief;
 pub(crate) mod calendar;
+pub mod carry;
 mod decisions;
 mod delivery;
+pub(crate) mod entry;
 pub(crate) mod dependency;
 mod forecast;
 mod impact;
@@ -25,6 +27,7 @@ use serde_json::{json, Value};
 pub(crate) use delivery::needs_review;
 pub(crate) use delivery::portfolio;
 pub(crate) use delivery::protected;
+pub(crate) use delivery::submission_checks;
 
 pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS work_records(
@@ -200,6 +203,8 @@ fn spec(name: &str, description: &str, mut props: Value, required: &[&str], writ
 }
 pub fn specs() -> Vec<Value> {
     let mut specs = delivery::specs();
+    specs.push(entry::spec_entry());
+    specs.extend(carry::specs());
     specs.extend(calendar::specs());
     specs.extend(impact::specs());
     specs.extend(brief::specs());
@@ -252,6 +257,7 @@ pub fn dispatch(store: &Store, name: &str, args: &Value) -> Result<Value> {
             return store.read_snapshot(|| calendar::view(store, text(args, "date")?))
         }
         "work_compare" => return store.read_snapshot(|| impact::compare(store, args)),
+        "work_carry_preview" => return store.read_snapshot(|| carry::preview(store, args)),
         "work_dependencies" => return store.read_snapshot(|| dependency::list(store)),
         "work_forecast" => return store.read_snapshot(|| forecast::preview(store, args)),
         "work_report" => return store.read_snapshot(|| report::draft(store, args)),
@@ -289,12 +295,26 @@ pub fn dispatch(store: &Store, name: &str, args: &Value) -> Result<Value> {
             );
             return Ok((serde_json::from_str(&result)?, false));
         }
+        // Dashboard drafts can switch between a task and a commitment. Both
+        // receipts must be checked under the same writer lock after a retry.
+        if op.starts_with("entry-") {
+            let used: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM commitment_operations WHERE op_id=?1)",
+                [op],
+                |r| r.get(0),
+            )?;
+            ensure!(!used, "相手待ちとして登録済みです。元の入力に戻り、同じ内容で再試行してください");
+        }
         let out = match name {
+            "work_entry" => entry::register(store, args)?,
+            "work_carry" => carry::apply(store, args)?,
             "work_delivery" => delivery::edit(store, args)?,
             "work_link" => delivery::link(store, args)?,
             "work_submit" => delivery::submit(store, args)?,
+            "work_delivery_check" => delivery::follow_up(store,args)?,
             "work_day" => calendar::edit(store, args)?,
             "work_accept" => impact::accept(store, args)?,
+            "work_reply_record" => impact::record_reply(store, args)?,
             "work_check" => brief::answer(store, args)?,
             "work_resume" => resume::start(store, args)?,
             "work_dependency" => dependency::edit(store, args)?,

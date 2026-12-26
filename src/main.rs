@@ -204,7 +204,7 @@ enum Cmd {
         #[arg(long)]
         reason: String,
     },
-    /// 持ち越し（理由必須。既定は次の営業日へ）
+    /// 持ち越し（理由必須。移動先省略時は元の日より後、かつ今日以降の最初の勤務日）
     Carry {
         id: String,
         #[arg(long)]
@@ -655,6 +655,15 @@ fn run() -> Result<i32> {
                         .map_or("なし".into(), |n| format!("{n}分"))
                 );
             }
+            if let Some(at) = draft["requested_at"].as_str() {
+                println!("回答希望　{}　原文　{}", at.replace('T', " "), text);
+            }
+            if let Some(note) = draft["timing_note"].as_str() {
+                println!("{note}");
+                if !preview && draft["requested_at"].is_null() {
+                    anyhow::bail!("日時を確かめてから登録してください");
+                }
+            }
             if preview {
                 return Ok(0);
             }
@@ -722,7 +731,7 @@ fn run() -> Result<i32> {
                 println!("Dayloop　約束の確認時刻を毎分チェックしています。終了するには Ctrl+C を押してください。");
                 loop {
                     let method = config::load().notify.method;
-                    match dayloop::reminders::tick(&store, &method, chrono::Utc::now()) {
+                    match dayloop::reminders::watch_tick(&store, &method, chrono::Utc::now()) {
                         Ok(n) if n > 0 => println!("{}　通知 {n}件", util::now()),
                         Ok(_) => {}
                         Err(e) => eprintln!("通知できませんでした。次回再試行します。{e}"),
@@ -733,7 +742,11 @@ fn run() -> Result<i32> {
             let now = chrono::Utc::now();
             if let Some(minutes) = snooze {
                 let until = dayloop::reminders::snooze(&store, id.as_deref(), minutes, now)?;
-                println!("通知再開 {}", util::local_datetime(&until));
+                if id.is_some() {
+                    println!("再通知の希望を保存しました　{}。配信には同じ台帳で remind --watch または serve の稼働が必要です。",util::local_datetime(&until));
+                } else {
+                    println!("通知休止の終了日時 {}", util::local_datetime(&until));
+                }
             } else {
                 let n = dayloop::reminders::tick(&store, &config::load().notify.method, now)?;
                 println!("通知 {n} 件");
@@ -901,7 +914,7 @@ fn run() -> Result<i32> {
                     parse_date(&t)?;
                     t
                 }
-                None => next_workday(&base)?,
+                None => dayloop::work::carry::default_target(&store, &base)?,
             };
             if let Some(r) = &reschedule {
                 parse_date(r)?;
@@ -930,7 +943,7 @@ fn run() -> Result<i32> {
                 0
             }
             "done" | "not_done" | "carry" | "drop" | "start" => {
-                let t = store.revise_task(&id, &choice, reason.as_deref())?;
+                let t = store.revise_current_task(&id, &choice, reason.as_deref())?;
                 println!(
                     "枝を更新: {}  {}  [{}]",
                     short(&t.id),

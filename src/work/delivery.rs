@@ -46,8 +46,15 @@ pub(super) fn specs() -> Vec<Value> {
             "work_link",
             "提出と同時に候補を採用、または新しい仕事を関連付け。candidate_id と title は片方だけ",
             json!({"id":string,"expected_revision":version,"candidate_id":string,"title":string,
-                "date":string,"due":string,"estimate_min":{"type":"integer"},"backlog":{"type":"boolean"},"evidence":string}),
+                "date":string,"due":string,"requested_at":string,"estimate_min":{"type":"integer"},"backlog":{"type":"boolean"},"evidence":string}),
             &["id", "expected_revision", "evidence"],
+            true,
+        ),
+        spec(
+            "work_delivery_check",
+            "提出を未確認のまま次に確認する日時と対応を記録。通知や提出済みの記録はしない",
+            json!({"id":string,"expected_revision":version,"next_check":string,"action":string}),
+            &["id","expected_revision","next_check","action"],
             true,
         ),
         spec(
@@ -162,7 +169,8 @@ pub(crate) fn portfolio(store: &Store) -> Result<Value> {
         hints[&c.id] = json!(suggestions(&rows, &c.title, c.source_ref.as_deref()));
     }
     Ok(
-        json!({"deliveries":rows,"projects":records(store,"project")?,"tasks":tasks,"suggestions":hints}),
+        json!({"deliveries":rows,"projects":records(store,"project")?,"tasks":tasks,"suggestions":hints,
+          "requested_at":entry::requests(store)?,"replies":impact::replies(store)?}),
     )
 }
 fn open(store: &Store, v: &Value) -> Result<Value> {
@@ -263,18 +271,55 @@ pub(super) fn link(store: &Store, v: &Value) -> Result<Value> {
                 "候補は完全なIDで指定してください"
             );
             ensure!(
-                due.is_none() && v["estimate_min"].is_null(),
+                due.is_none() && v["estimate_min"].is_null() && v["requested_at"].is_null(),
                 "候補の見積は採用後に指定してください"
             );
             store.accept_candidate_silent(id, plan)?
         }
         (None, Some(title)) => {
-            store.add_task(title, due, v["estimate_min"].as_i64(), "manual", None, plan)?
+            let t = store.add_task(title, due, v["estimate_min"].as_i64(), "manual", None, plan)?;
+            entry::remember(store, &t.id, optional(v, "requested_at")?)?;
+            t
         }
         _ => bail!("候補IDか新しい仕事の名前をひとつ指定してください"),
     };
     let after = attach(store, d, &t, evidence)?;
     Ok(json!({"delivery":after,"task":t}))
+}
+
+/// Unlike unanswered work, these checks must not block a journal. Include
+/// overdue items even if their original day has already been closed.
+pub(crate) fn submission_checks(store: &Store, date: &str) -> Result<Vec<Value>> {
+    let day = util::parse_date(date)?;
+    let mut checks = vec![];
+    for d in expanded(store)?.into_iter().filter(|d| d["status"]=="open") {
+        let deadline = DateTime::parse_from_rfc3339(text(&d,"deadline")?)?;
+        let revisit = d["follow_up"]["next_check"].as_str()
+            .map(DateTime::parse_from_rfc3339).transpose()?;
+        if deadline.with_timezone(&chrono::Local).date_naive()>day
+            && revisit.is_none_or(|at| at.with_timezone(&chrono::Local).date_naive()>day) {
+            continue;
+        }
+        let mut remaining=vec![];
+        for id in d["lineage_ids"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            let t=exact_task(store,id)?;
+            if !t.state.is_terminal() { remaining.push(t.title); }
+        }
+        checks.push(json!({"id":d["id"],"revision":d["revision"],"recipient":d["recipient"],
+            "artifact":d["artifact"],"deadline":d["deadline"],"project_name":d["project_name"],
+            "follow_up":d["follow_up"],"remaining":remaining}));
+    }
+    Ok(checks)
+}
+
+pub(super) fn follow_up(store: &Store, v: &Value) -> Result<Value> {
+    let mut d = open(store, v)?;
+    let at = time(text(v,"next_check")?)?;
+    ensure!(DateTime::parse_from_rfc3339(&at)? > crate::demo::planning_instant()?,
+        "次に確認する日時は今より後にしてください");
+    let action = text(v,"action")?;
+    d["follow_up"] = json!({"next_check":at,"action":action});
+    Ok(json!({"delivery":save(store,"delivery","follow_up",d,Some(action),None)?}))
 }
 
 pub(super) fn submit(store: &Store, v: &Value) -> Result<Value> {
@@ -289,6 +334,7 @@ pub(super) fn submit(store: &Store, v: &Value) -> Result<Value> {
         );
     }
     d["status"] = json!("submitted");
+    if let Some(fields)=d.as_object_mut() { fields.remove("follow_up"); }
     d["submitted_at"] = json!(now());
     d["submission_evidence"] = json!(evidence);
     Ok(json!({"delivery":save(store,"delivery","submit",d,None,Some(evidence))?}))

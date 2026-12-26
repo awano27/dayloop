@@ -17,7 +17,7 @@ function meetingFields(m={start:'',end:'',subject:''}) {
       ${input('meeting_end','終了',`required type="time" value="${e(m.end)}"`)}</div>
     <button type="button" class="plain" data-remove-meeting>この予定を外す</button></fieldset>`;
 }
-async function calendarDialog(date) {
+async function calendarDialog(date,back) {
   const c=await api('work_calendar',{date}),op_id=newId();
   dialog('勤務枠と予定を確認',`<h3>${e(dateLabel(date))}　${badge(calendarLabels[c.status],!knownCalendar(c.status))}</h3>
     <p class="muted">この日の試算に使います。外部カレンダーや通常の勤務設定は変更しません。</p>
@@ -29,14 +29,17 @@ async function calendarDialog(date) {
         empty(c.import_status==='complete'?'取得した予定は0件です。':'取込済みの予定はありません。別の予定がないか確認してください。')}
       <div id="manual-events">${c.busy.map(meetingFields).join('')}</div>
       <button type="button" class="plain" id="add-meeting">＋ 会議や休憩を追加</button>
-    </div>`,'この日の予定を確認して保存',f=>{
+    </div>`,'この日の予定を確認して保存',async f=>{
       const busy=[...document.querySelectorAll('#manual-events .meeting')].map(row=>({
         start:row.querySelector('[name=meeting_start]').value,end:row.querySelector('[name=meeting_end]').value,
         subject:row.querySelector('[name=subject]').value
       }));
-      return change('work_day',{date,op_id,confirmed:true,expected_revision:c.revision,off:!!f.off,
+      await change('work_day',{date,op_id,confirmed:true,expected_revision:c.revision,off:!!f.off,
         start:f.off?c.start:f.start,end:f.off?c.end:f.end,busy:f.off?c.busy:busy},'この日の勤務枠と予定を記録しました');
-    });
+      if(back) await back();
+    },back);
+  if(back) $('fields').insertAdjacentHTML('beforeend','<button type="button" id="calendar-back" class="plain">保存せず試算に戻る</button>');
+  if(back) $('calendar-back').onclick=()=>exclusive(back);
   $('add-meeting').onclick=()=>{
     $('manual-events').insertAdjacentHTML('beforeend',meetingFields());
     $('manual-events').lastElementChild.querySelector('input').focus();

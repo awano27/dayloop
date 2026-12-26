@@ -4,7 +4,7 @@ function impactEntry() {
   if(closed()) return '';
   const c=data.demo && data.candidates.find(x=>x.source_ref==='sample:review');
   if(c) return `<section class="consult"><div class="eyebrow">15時に届いた相談</div>
-    <h3>${e(c.title)}</h3><p>「16時までにお願いできますか」</p>
+    <h3>${e(c.entry?.title||c.title)}</h3><p>「16時までにお願いできますか」</p>
     ${btn('compare-candidate','4つの案を比較する',c.id,'primary')}</section>`;
   return '';
 }
@@ -16,7 +16,7 @@ function impactDeliveryChoice(candidate) {
   });
   return `${deliverySelect()}${hints.join('')}`;
 }
-const choiceNames={decline:'引き受けない',full:'全件',brief:'要点のみ',later:'時刻を変更'};
+const choiceNames={decline:'辞退',full:'全件',brief:'要点のみ',later:'時刻を相談'};
 function impactDeadline(d,o) {
   const diff=o.affected.find(x=>x.id===d.id);
   const alert=['late','buffer','unknown','verify'].includes(d.status);
@@ -37,9 +37,11 @@ function impactCard(o,view) {
     <span><input type="radio" name="choice" value="${e(o.choice)}">${choiceNames[o.choice]}
     ${o.choice===view.recommended && o.safe?badge('おすすめ'):''}</span>
     <span class="impact-time">${timed?e(o.start+'〜'+(o.end||'翌日')+' ・ '+o.minutes+'分'):'元の計画'}</span>
+    ${timed?`<span class="answer-difference ${o.answer_late_min?'danger':''}">回答 ${e(o.end||'翌日')} ・ ${o.answer_late_min?o.answer_late_min+'分超過':o.reason||view.provisional?'要確認':'希望内'}</span>`:''}
     ${o.reason?`<span class="danger">${e(o.reason)}</span>`:''}
     ${o.deadlines.map(d=>impactDeadline(d,o)).join('')}
     ${o.displaced.map(t=>`<small class="danger">枠から外れる仕事　${e(t)}</small>`).join('')}
+    ${o.uncertain.map(s=>`<small class="danger">${e(s)}</small>`).join('')}
     ${o.risk&&!o.reason&&!o.deadlines.length?'<small class="danger">既存の予定に要確認事項あり</small>':''}
   </label>`;
 }
@@ -77,9 +79,18 @@ function setSubmit(enabled,label) {
   $('submit').dataset.disabled=String(!enabled);
   $('submit').textContent=label;
 }
-function impactDialog(candidateId,entry={}) {
+async function impactDialog(candidateId,entry={},saved=null) {
   const candidate=candidateId?data.candidates.find(c=>c.id===candidateId):null;
   if(candidateId && !candidate) throw Error('受信箱を更新してください。');
+  const raw=candidate?.title||entry.title;
+  if(!saved && !entry.original && raw && (candidate||/まで|午前中/.test(raw))) {
+    const parsed=candidate?candidate.entry:await api('parse_entry',{text:raw});
+    if(parsed?.kind==='task') {
+      entry={...parsed,...entry,title:parsed.original?parsed.title:raw,due:entry.due||parsed.due,
+        original:entry.original||parsed.original,timing_note:entry.timing_note||parsed.timing_note,
+        min:entry.min||parsed.estimate_min,requested_at:entry.requested_at||parsed.requested_at};
+    }
+  }
   const initial=candidate?.title||entry.title?.trim()||'';
   const minutes=Number(entry.min||30);
   const currentMinute=()=>{
@@ -88,18 +99,28 @@ function impactDialog(candidateId,entry={}) {
   };
   const clock=m=>String(Math.floor(m/60)).padStart(2,'0')+':'+String(m%60).padStart(2,'0');
   const start=Math.min(1437,Math.max(currentMinute(),Number(data.calendar.start.slice(0,2))*60+Number(data.calendar.start.slice(-2))));
-  const when=(k,label,m)=>input(k,label,`type="time" required value="${clock(Math.min(1439,m))}"`);
+  const requested=entry.requested_at?entry.requested_at.split('T'):null;
+  const unknown=!requested&&!!entry.timing_note;
+  let provisional=saved?.provisional??(!requested||requested[0]!==data.date);
+  const when=(k,label,m)=>input(k,label,`type="time" required value="${e(saved?.values[k]??(k==='requested_by'&&(requested||unknown)?(requested?.[1]||''):clock(Math.min(1439,m))))}"`);
   const count=(k,label,m)=>input(k,label,`type="number" required min="1" max="1440" value="${m}"`);
   let assumptionKey='';
-  const op_id=newId(),edited=new Map();
+  const op_id=saved?.op_id||entry.frame?.flow.id||newId(),edited=saved?.edited||new Map();
   let view,request,delay,sequence=0,choice;
   dialog('依頼を受ける前に',`<div id="impact">
-    <div id="impact-inputs">
+    <details id="impact-inputs" ${provisional||!initial?'open':''}>
+      <summary data-initial-focus><span id="impact-summary">${e(initial||'依頼内容')}</span>　条件を確認・変更</summary>
       ${candidate?`<h3>${e(initial)}</h3><small id="impact-origin">出所　${e(deliveryOrigin(candidate))}</small>`:input('title','仕事の名前',`required maxlength="250" value="${e(initial)}"`)}
+      ${entry.original&&!candidate?`<small>原文　${e(entry.original)}</small>`:''}
       <div class="impact-fields">
         ${when('start','開始',start)}${when('requested_by','回答希望',start+60)}
         ${count('full_min','全件（分）',minutes)}${count('brief_min','要点（分）',Math.min(15,minutes))}
         ${when('later','変更案の開始',start+90)}
+      </div>
+      <div class="row">
+        ${input('requested_date','回答希望日',`type="date" required value="${e(requested?.[0]||(unknown&&entry.due)||data.date)}"`)}
+        <small id="time-note">${e(entry.timing_note||(!requested?'回答希望が未入力です。仮の時刻を直すか、確認してください。':''))}</small>
+        <button type="button" class="plain" id="confirm-time" ${provisional&&!unknown?'':'hidden'}>この回答希望で確認</button>
       </div>
       <div class="spread"><small id="impact-calendar"></small><button type="button" class="plain" id="impact-now">今から</button></div>
       ${candidate?impactDeliveryChoice(candidate):entry.delivery_id?`<p>関連する提出　${e(deliveryTitle(deliveryById(entry.delivery_id)))}</p>`:''}
@@ -107,21 +128,25 @@ function impactDialog(candidateId,entry={}) {
       <details id="hypotheses" hidden><summary>提出の仮条件を変える</summary>
         <small>仮条件は試算だけに使います。登録する場合は元の条件に戻してください。</small>
         <div id="impact-assumptions"></div><button type="button" id="reset-assumptions" class="plain">元の条件に戻す</button></details>
-    </div>
-    <div class="spread"><small>案を選んで登録するまで台帳は変わりません。</small>
-      <button type="button" class="plain" id="recompare">再試算</button></div>
+    </details>
     <div id="impact-advice" role="status"></div>
-    <div id="impact-result"></div>
+    <div class="spread impact-legend"><small id="choice-hint">選ぶと返信案を確認できます。選択だけでは登録されません。</small>
+      <button type="button" class="plain" id="recompare">再試算</button></div>
+    <div id="impact-result" role="radiogroup" aria-label="4つの対応案" aria-describedby="choice-hint"></div>
     <div id="reply-box" hidden>
       <label><span id="draft-label"></span><textarea id="draft-reply" rows="2" maxlength="4000"></textarea></label>
       <div class="row"><button type="button" id="impact-copy">下書きをコピー</button><small id="copy-state" role="status"></small></div>
       <label id="risk-label" hidden><input type="checkbox" name="risk">遅れや未確認事項を確認し、この条件で登録します</label>
+      <label id="agreement-label" hidden><input type="checkbox" name="agreement">変更後の時刻に相手の同意を得ました</label>
       <small id="accept-summary"></small>
     </div>
     ${candidate?'':'<button type="button" class="plain" id="back-entry">新規登録に戻る</button>'}
   </div>`,'案を選んでください',async f=>{
     if(!choice||!view||!request) throw Error('試算した案を選択してください。');
-    if(choice.choice==='decline') return $('editor').close();
+    if(choice.choice==='decline') {
+      if(entry.frame) finishEntry(entry.frame.flow);
+      return $('editor').close();
+    }
     if(candidate && (f.delivery_id||'')!==(request.delivery_id||'')) {
       recalc();
       throw Error('関連する提出が変わりました。案を選び直してください。');
@@ -129,9 +154,15 @@ function impactDialog(candidateId,entry={}) {
     if(!choice.can_apply || !valid()) throw Error('登録条件を確認してください。');
     try {
       const note=readResumeNote();
+      const reply=draft.value;
       await change('work_accept',{request,revision:view.revision,choice:choice.choice,op_id,confirmed:true,
+        ...(choice.choice==='later'?{agreed_change:agreement.checked}:{}),
         ...(note?{resume_note:note}:{}),
-        ...(choice.risk?{acknowledge_risk:!!f.risk}:{})},'今日の予定に追加しました。返信は送信していません。');
+        ...(choice.risk?{acknowledge_risk:!!f.risk}:{})},'予定を登録しました。返信は未送信です。',
+        result=>{
+          if(entry.frame) finishEntry(entry.frame.flow);
+          retainReply(result,reply);
+        });
     } catch(err) {
       if(err.message.includes('再試算') || (candidate && /提出の約束を再表示|候補は変更済み/.test(err.message))) {
         choice=null; view=null; request=null;
@@ -144,12 +175,19 @@ function impactDialog(candidateId,entry={}) {
     }
   });
   const root=$('impact'),conditions=$('impact-inputs'),result=$('impact-result'),advice=$('impact-advice');
-  const risk=$('risk-label').querySelector('input'),draft=$('draft-reply');
+  const risk=$('risk-label').querySelector('input'),draft=$('draft-reply'),agreement=$('agreement-label').querySelector('input');
   const values=()=>Object.fromEntries(new FormData($('form')));
+  function snapshot() {
+    let overrides=[];
+    try {overrides=readAssumptions();} catch { /* Invalid trial inputs must not prevent going back. */ }
+    return {values:values(),overrides,provisional,edited,op_id,
+      paused:$('pause-enabled')?.checked,task:$('pause-task')?.value};
+  }
+  if(entry.frame) dialogBack=()=>returnFromImpact(entry,snapshot(),false);
   const active=()=>root.isConnected&&$('editor').open;
-  const draftKey=o=>JSON.stringify([request.delivery_id,o.draft]);
+  const draftKey=o=>JSON.stringify([request.delivery_id,o.choice,o.draft]);
   function valid() {
-    return choice && (choice.choice==='decline'||(choice.can_apply&&(!choice.risk||risk.checked)));
+    return choice && (choice.choice==='decline'||(choice.can_apply&&(!choice.risk||risk.checked)&&(choice.choice!=='later'||agreement.checked)));
   }
   function sync() {
     setSubmit(!!valid(),choice?.choice==='decline'?'登録せず閉じる':choice?.can_apply?'この案で今日に登録':
@@ -158,7 +196,16 @@ function impactDialog(candidateId,entry={}) {
   function select(o) {
     choice=o;
     $('reply-box').hidden=false;
+    $('jump-reply')?.remove();
+    const jump=document.createElement('button');
+    jump.type='button';
+    jump.id='jump-reply';
+    jump.textContent='選んだ案の返信文を確認';
+    jump.onclick=()=>{draft.focus(); draft.scrollIntoView({block:'center'});};
+    result.querySelector('input:checked').closest('label').after(jump);
     risk.checked=false;
+    agreement.checked=false;
+    $('agreement-label').hidden=o.choice!=='later'||!o.can_apply;
     $('risk-label').hidden=!o.can_apply||!o.risk;
     $('draft-label').textContent='返信案（'+choiceNames[o.choice]+'）・ 送信しません';
     $('copy-state').textContent='';
@@ -184,28 +231,24 @@ function impactDialog(candidateId,entry={}) {
       if(!active()) return;
       try {
         const v=values();
+        $('impact-summary').textContent=[candidate?.entry?.title||candidate?.title||v.title||'依頼内容',
+          v.start+'開始','回答希望 '+(v.requested_date===data.date?'今日':v.requested_date)+' '+(v.requested_by||'未確定')+
+          (provisional?'（仮）':'')].join(' ・ ');
         if(!candidate && !v.title?.trim()) throw Error('仕事の名前を入力すると試算できます。');
         if([...conditions.querySelectorAll('input')].some(x=>!x.closest('[data-note]')&&!x.checkValidity())) throw Error('開始時刻、回答希望、所要時間を確認してください。');
         const pause=readPause();
-        const overrides=readAssumptions();
+        const overrides=assumptionKey?readAssumptions():saved?.overrides||[];
         const delivery=candidate?v.delivery_id:entry.delivery_id;
         const input={date:data.date,...(candidate?{candidate_id:candidateId}:{title:v.title.trim()}),
           ...(pause?{pause}:{}),
-          ...(delivery?{delivery_id:delivery}:{}),...(entry.due?{due:entry.due}:{}),
-          start:v.start,requested_by:v.requested_by,later:v.later,full_min:Number(v.full_min),brief_min:Number(v.brief_min),
+          ...(delivery?{delivery_id:delivery,expected_delivery_revision:candidate?
+            Number($('form').elements.delivery_id.selectedOptions[0].dataset.revision):entry.expected_delivery_revision}:{}),
+          ...(entry.due?{due:entry.due}:{}),
+          start:v.start,requested_by:v.requested_by,requested_date:v.requested_date,provisional,
+          later:v.later,full_min:Number(v.full_min),brief_min:Number(v.brief_min),
           ...(overrides.length?{overrides}:{})};
         const response=await api('work_compare',{request:input});
         if(!active()||seq!==sequence) return;
-        if(candidate && delivery && response.source_revision!==data.revision) {
-          // A retry can see a newer ledger than this selector, including a
-          // reassignment to another project with the same recipient and title.
-          const latest=await api('work_portfolio');
-          if(!active()||seq!==sequence) return;
-          const selected=latest.deliveries.find(d=>d.id===delivery&&d.status==='open');
-          if(!selected || selected.revision!==deliveryById(delivery).revision) {
-            throw Error('関連する提出が変更されました。画面を更新して提出先と案件を確認してください。');
-          }
-        }
         const cal=response.calendar;
         $('impact-calendar').textContent=[dateLabel(input.date),'終業 '+cal.end,calendarLabels[cal.status],
           ...cal.meetings.map(m=>showEventTime(m.start)+'〜'+showEventTime(m.end))].join(' ・ ');
@@ -220,13 +263,34 @@ function impactDialog(candidateId,entry={}) {
             }
           }
         }
-        request=input; view=response;
-        advice.innerHTML=`<div class="${response.baseline_late||response.warnings.length?'alert':'impact-tip'}">
+        request=input; view={...response,provisional};
+        const short=response.max_safe_min;
+        const needsCalendar=!['confirmed','complete'].includes(cal.status);
+        const safe=response.options.find(o=>o.choice===response.recommended&&o.safe);
+        advice.innerHTML=`<div class="impact-figures">
+          <div><small>${v.start===clock(currentMinute())?'今から':e(v.start)+'から'}連続で使える時間</small>
+            <strong>${short?'最大'+short+'分':response.warnings.length?'要確認':'条件内の空きなし'}</strong></div>
+          <div><small>今日の残り勤務枠（会議を除く）</small>
+            <strong>${needsCalendar?'参考 ':''}${response.remaining_min}分</strong></div>
+          </div>
+          <div class="${!safe||response.warnings.length?'alert':'impact-tip'}">
           <strong>${e(response.recommendation)}</strong>
-          ${response.max_safe_min?`<span>今の開始なら最大 ${response.max_safe_min}分</span>`:''}
-          ${response.earliest_safe?`<span>全件の最短開始 ${e(response.earliest_safe)}</span>`:''}
-          ${response.warnings.map(s=>`<p>${e(s)}</p>`).join('')}</div>`;
-        result.innerHTML=response.options.map(o=>impactCard(o,response)).join('');
+          ${response.earliest_safe?`<span>先約を守れる全件の最短開始 ${e(response.earliest_safe)}</span>`:''}
+          ${response.warnings.map(s=>`<p>${e(s)}</p>`).join('')}
+          ${short&&short<input.brief_min?`<button type="button" id="try-short" class="primary">${short}分で再試算</button>`:''}
+          ${needsCalendar?'<button type="button" id="check-calendar">勤務枠と予定を確認</button>':''}</div>`;
+        const order=['full','brief','later','decline'];
+        const rank=o=>o===safe?-1:order.indexOf(o.choice);
+        const ordered=[...response.options].sort((a,b)=>rank(a)-rank(b));
+        result.innerHTML=ordered.map(o=>impactCard(o,view)).join('');
+        if($('try-short')) $('try-short').onclick=()=>{
+          $('form').elements.brief_min.value=short;
+          recalc();
+        };
+        if($('check-calendar')) $('check-calendar').onclick=()=>exclusive(()=>{
+          const current=snapshot();
+          return calendarDialog(data.date,()=>impactDialog(candidateId,entry,current));
+        });
       } catch(err) {
         if(active() && seq===sequence) advice.textContent=err.message;
       }
@@ -237,12 +301,18 @@ function impactDialog(candidateId,entry={}) {
   };
   draft.oninput=()=>{edited.set(draftKey(choice),draft.value); $('copy-state').textContent='';};
   risk.onchange=sync;
+  agreement.onchange=sync;
+  $('confirm-time').onclick=()=>{
+    provisional=false;
+    $('confirm-time').hidden=true;
+    $('time-note').textContent='';
+    recalc();
+  };
   $('impact-copy').onclick=()=>copyText(draft,$('copy-state'));
   $('recompare').onclick=()=>recalc();
   $('impact-now').onclick=()=>{
     const fields=$('form').elements, m=Math.min(1437,currentMinute());
     fields.start.value=clock(m);
-    if(fields.requested_by.value<=fields.start.value) fields.requested_by.value=clock(Math.min(1439,m+60));
     if(fields.later.value<=fields.start.value) fields.later.value=clock(Math.min(1439,m+90));
     recalc();
   };
@@ -251,9 +321,29 @@ function impactDialog(candidateId,entry={}) {
     recalc();
   };
   if(!candidate) $('back-entry').onclick=()=>{
-    const v=values(); newTask({...entry,title:v.title,estimate_min:Number(v.full_min)||entry.min});
+    if(entry.frame) return exclusive(()=>returnFromImpact(entry,snapshot(),true));
+    const v=values(); newTask({...entry,title:v.title,estimate_min:Number(v.full_min)||entry.min,
+      requested_at:provisional?entry.requested_at:v.requested_date+'T'+v.requested_by,timing_note:provisional?entry.timing_note:''});
   };
   bindPause();
-  conditions.oninput=event=>{if(!event.target.closest('[data-note]')) recalc(180);};
+  if(saved) {
+    if(saved.paused&&$('pause-task')) {
+      $('pause-task').value=saved.task;
+      $('pause-task').oninput();
+      $('pause-enabled').checked=true;
+      $('pause-enabled').oninput();
+    }
+    for(const field of conditions.querySelectorAll('[name]')) {
+      if(Object.hasOwn(saved.values,field.name)) field.value=saved.values[field.name];
+    }
+  }
+  conditions.oninput=event=>{
+    if(event.target.name==='requested_by'||(event.target.name==='requested_date'&&requested)) {
+      provisional=false;
+      $('confirm-time').hidden=true;
+      $('time-note').textContent='';
+    }
+    if(!event.target.closest('[data-note]')) recalc(180);
+  };
   recalc();
 }

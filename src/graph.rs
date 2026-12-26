@@ -8,7 +8,7 @@ use crate::facts::{DueRelation, Fit};
 use crate::model::{State, Task};
 use crate::reason;
 use crate::store::Store;
-use crate::util::{self, next_workday};
+use crate::util;
 
 pub const GRAPH_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS graph_nodes (
@@ -403,7 +403,13 @@ fn reason_text(edge: &Learned) -> Option<String> {
     edge.reason_code.as_deref().map(reason::reason_for_ledger)
 }
 
-fn apply_task_choice(store: &Store, t: &Task, edge: &Learned) -> Result<bool> {
+#[derive(Clone, Copy)]
+enum CarryBasis {
+    RecordedDay,
+    CurrentDay,
+}
+
+fn apply_task_choice(store: &Store, t: &Task, edge: &Learned, basis: CarryBasis) -> Result<bool> {
     let reason = reason_text(edge);
     let applied = match edge.to_choice.as_str() {
         "done" => {
@@ -427,7 +433,10 @@ fn apply_task_choice(store: &Store, t: &Task, edge: &Learned) -> Result<bool> {
         "carry" => {
             let Some(r) = reason else { return Ok(false) };
             let base = t.plan_date.clone().unwrap_or_else(util::today);
-            let to = next_workday(&base)?;
+            let to = match basis {
+                CarryBasis::RecordedDay => util::next_workday(&base)?,
+                CarryBasis::CurrentDay => crate::work::carry::default_target(store, &base)?,
+            };
             match store.carry_over_silent(&t.id, &r, &to, None) {
                 Ok(_) => true,
                 Err(e) if e.downcast_ref::<crate::store::CarryBlocked>().is_some() => false,
@@ -483,7 +492,7 @@ pub(crate) fn reuse_task(store: &Store, t: &Task) -> Result<usize> {
     {
         return Ok(0);
     }
-    if !apply_task_choice(store, t, &edge)? {
+    if !apply_task_choice(store, t, &edge, CarryBasis::CurrentDay)? {
         return Ok(0);
     }
     crate::learning::log(store, &edge.id, Some(&t.id), "reuse", None)?;
@@ -532,7 +541,14 @@ pub(crate) fn apply_candidate_rule(
 }
 
 impl Store {
+    /// Amend a decision as of its recorded day. This preserves the original
+    /// ledger API for backdated corrections. Use revise_current_task to resume.
     pub fn revise_task(&self, id: &str, choice: &str, reason: Option<&str>) -> Result<Task> {
+        self.revise_decision(id, choice, reason, None, CarryBasis::RecordedDay)
+    }
+
+    /// A live correction must not put work back into an intervening past day.
+    pub fn revise_current_task(&self, id: &str, choice: &str, reason: Option<&str>) -> Result<Task> {
         self.revise_with_origin(id, choice, reason, None)
     }
 
@@ -542,6 +558,17 @@ impl Store {
         choice: &str,
         reason: Option<&str>,
         confidence: Option<f64>,
+    ) -> Result<Task> {
+        self.revise_decision(id, choice, reason, confidence, CarryBasis::CurrentDay)
+    }
+
+    fn revise_decision(
+        &self,
+        id: &str,
+        choice: &str,
+        reason: Option<&str>,
+        confidence: Option<f64>,
+        basis: CarryBasis,
     ) -> Result<Task> {
         if !matches!(choice, "done" | "not_done" | "carry" | "drop" | "start") {
             anyhow::bail!("選択肢が不正です: {choice}");
@@ -577,7 +604,7 @@ impl Store {
             record(self, &sit, choice, code.as_deref())?;
             let edge =
                 resolve(self, &sit)?.ok_or_else(|| anyhow::anyhow!("枝が書けませんでした"))?;
-            if target.state.is_open() && !apply_task_choice(self, &target, &edge)? {
+            if target.state.is_open() && !apply_task_choice(self, &target, &edge, basis)? {
                 anyhow::bail!("{choice} を適用できませんでした。判断は変更していません");
             }
             crate::learning::log(

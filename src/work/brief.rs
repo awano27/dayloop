@@ -388,6 +388,12 @@ fn decision(
         for d in &cap.deadlines {
             let name = format!("{}への{}", d.recipient, d.artifact);
             if d.status == "verify" {
+                let postponed = view["submission_checks"].as_array().into_iter().flatten()
+                    .find(|item|item["id"]==d.id)
+                    .and_then(|item| item["follow_up"]["next_check"].as_str())
+                    .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+                    .is_some_and(|at|at.with_timezone(&chrono::Local).naive_local()>crate::demo::planning_now());
+                if postponed {continue;}
                 return prompt(
                     "verify",
                     &d.id,
@@ -700,7 +706,14 @@ pub(crate) fn overview(
             .filter(|id| !jobs.contains_key(*id))
             .map(|id| exact_task(store, id))
             .collect::<Result<Vec<_>>>()?;
-        due.sort_by(|a, b| (&a.due, &a.id).cmp(&(&b.due, &b.id)));
+        let requests = if due.is_empty() { Value::Null } else { entry::requests(store)? };
+        // Deadlines without a time are day boundaries. A requested response
+        // may fall earlier and must not be presented as an invented due date.
+        due.sort_by_cached_key(|t| {
+            let cutoff = t.due.as_ref().map(|d| format!("{d}T23:59"))
+                .into_iter().chain(requests[&t.id].as_str().map(str::to_owned)).min();
+            (cutoff, t.id.clone())
+        });
         if let Some(t) = due.iter().find(|t| {
             !view["blocked_task_ids"]
                 .as_array()
@@ -709,14 +722,21 @@ pub(crate) fn overview(
             let (kind, target, label) = match t.plan_date.as_deref() {
                 None => ("restore", &t.id[..], "未計画に残っています。"),
                 Some(from) if from < date => ("prior", from, "過去の未完了に残っています。"),
-                _ => ("future", "forecast", "仕事の予定日が期限より後です。"),
+                _ => ("future", "forecast", "仕事の予定日が間に合いません。"),
             };
+            let mut reason = String::new();
+            if let Some(at) = requests[&t.id].as_str() {
+                reason.push_str(&format!("回答希望は{}です。", at.replace('T', " ")));
+            }
+            if let Some(due) = &t.due {
+                reason.push_str(&format!("仕事の期限は{due}です。"));
+            }
             decision = prompt(
                 kind,
                 target,
                 &format!("{} の作業日を確認", t.title),
-                &format!("期限は{}です。{label}", t.due.as_deref().unwrap_or(date)),
-                "今日の作業に含めるか、期限の相談が必要です。",
+                &format!("{reason}{label}"),
+                "今日の作業に含めるか、日程の相談が必要です。",
             );
         }
     }

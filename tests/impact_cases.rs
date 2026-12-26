@@ -17,6 +17,25 @@ fn request() -> Value {
            "full_min":30,"brief_min":15,"later":"16:30"})
 }
 
+#[test]
+fn an_entry_receipt_survives_a_lost_response_and_switching_forms() {
+    for task_first in [true, false] {
+        let home = Home::new();
+        let s = home.open();
+        let task = json!({"op_id":"entry-retry","confirmed":true,"date":DAY,"title":"契約の確認"});
+        let wait = json!({"op_id":"entry-retry","request":"納期","counterparty":"仕入先",
+            "source":"manual","next_check":at(DAY,"15:05"),"evidence":"合意"});
+        let (first, second) = if task_first {
+            (("work_entry", task), ("commitment_register", wait))
+        } else {
+            (("commitment_register", wait), ("work_entry", task))
+        };
+        let receipt = call(&s, first.0, first.1.clone());
+        reject(&s, second.0, second.1);
+        assert_eq!(call(&s, first.0, first.1), receipt);
+    }
+}
+
 fn compare(s: &Store, r: &Value) -> Value {
     let view = call(s, "work_compare", json!({"request":r}));
     assert!(view["revision"].as_str().is_some_and(|v| !v.is_empty()));
@@ -122,6 +141,21 @@ fn a_due_task_returned_to_backlog_cannot_disappear_from_intake_or_be_silently_sc
 }
 
 #[test]
+fn a_requested_response_is_not_a_work_deadline_in_the_brief() {
+    let home = Home::new();
+    let s = home.open();
+    day(&s, DAY, "15:00", "18:00", json!([]));
+    for time in ["15:50", "15:05"] {
+        write(&s, "work_entry", json!({"date":DAY,"title":time,"backlog":true,
+            "estimate_min":10,"requested_at":format!("{DAY}T{time}")}));
+    }
+    let view = call(&s, "work_brief", json!({"date":DAY}));
+    let reason = view["brief"]["decision"]["reason"].as_str().unwrap();
+    assert!(reason.contains("15:05") && reason.contains("回答希望"), "{reason}");
+    assert!(!reason.contains("期限") && reason.contains("未計画"), "{reason}");
+}
+
+#[test]
 fn a_later_ordinary_slot_cannot_hide_the_first_held_slot_even_without_a_delivery() {
     for other in [15, 60] {
         let h = Home::new();
@@ -144,6 +178,111 @@ fn a_later_ordinary_slot_cannot_hide_the_first_held_slot_even_without_a_delivery
             assert_eq!(v["brief"]["decision"]["id"], w["id"]);
         }
     }
+}
+
+#[test]
+fn requester_and_delivery_clocks_are_independent_and_never_auto_shortened() {
+    let home=Home::new();
+    let s=home.open();
+    proposal(&s,"15:15",45);
+    let reader=home.sql();
+    let before=version(&reader);
+    let mut r=request();
+    r["requested_by"]=json!("15:10");
+    let v=compare(&s,&r);
+    assert_eq!(v["max_safe_min"],10);
+    assert_eq!(v["recommended"],"decline");
+    for (key,end,over,finish,late) in [("full","15:30",20,"17:15",15),("brief","15:15",5,"16:00",0),("later","17:00",110,"16:00",0)] {
+        let opt=option(&v,key);
+        assert_eq!(opt["end"],end);
+        assert_eq!(opt["answer_late_min"],over);
+        assert_eq!(opt["safe"],false);
+        assert_eq!(opt["deadlines"][0]["finish"],finish);
+        assert_eq!(opt["deadlines"][0]["late_min"],late);
+    }
+    assert!(option(&v,"decline")["answer_late_min"].is_null());
+    reject(&s,"work_accept",accept(&r,&v,"brief"));
+    r["brief_min"]=json!(10);
+    reject(&s,"work_accept",accept(&r,&v,"brief"));
+    let shorter=compare(&s,&r);
+    assert_eq!(shorter["recommended"],"brief");
+    assert_eq!(option(&shorter,"brief")["end"],"15:10");
+    assert_eq!(option(&shorter,"brief")["answer_late_min"],0);
+    assert_eq!(option(&shorter,"brief")["deadlines"][0]["finish"],"16:00");
+    r["provisional"]=json!(true);
+    let tentative=compare(&s,&r);
+    assert!(tentative["max_safe_min"].is_null());
+    assert!(!tentative["options"].as_array().unwrap().iter().any(|o|o["safe"]==true || o["can_apply"]==true));
+    assert_eq!(before,version(&reader));
+    r.as_object_mut().unwrap().remove("provisional");
+    let args=accept(&r,&shorter,"brief");
+    let saved=call(&s,"work_accept",args.clone());
+    assert_eq!(call(&s,"work_accept",args),saved);
+    let times=call(&s,"work_portfolio",json!({}))["requested_at"].clone();
+    assert_eq!(times[saved["task"]["id"].as_str().unwrap()],format!("{DAY}T15:10"));
+}
+
+#[test]
+fn an_older_candidate_uses_the_receipt_day_and_the_agreed_change_is_explicit() {
+    let home=Home::new();
+    let s=home.open();
+    proposal(&s,"15:15",45);
+    let c=s.add_candidate("明日15時10分までに契約書を確認 30分","test",None).unwrap().unwrap();
+    home.sql().execute("UPDATE candidates SET created_at=?1 WHERE id=?2", rusqlite::params![at("2099-01-04","14:00"),c.id]).unwrap();
+    let t=s.accept_candidate(&c.id,None).unwrap();
+    assert_eq!(t.due.as_deref(),Some(DAY));
+    assert_eq!(t.estimate_min,Some(30));
+    assert_eq!(t.title,"契約書を確認");
+    assert_eq!(call(&s,"work_portfolio",json!({}))["requested_at"][&t.id],format!("{DAY}T15:10"));
+    let r=request();
+    let view=compare(&s,&r);
+    let mut args=accept(&r,&view,"later");
+    args["agreed_change"]=json!(true);
+    args["acknowledge_risk"]=json!(true);
+    let applied=call(&s,"work_accept",args);
+    assert_eq!(applied["booking"]["request"]["requested_by"],"16:00");
+    assert_eq!(applied["booking"]["agreed_change"],true);
+    assert_eq!(call(&s,"work_portfolio",json!({}))["requested_at"][applied["task"]["id"].as_str().unwrap()], format!("{DAY}T17:00"));
+}
+
+#[test]
+fn a_confirmed_request_time_survives_registration_and_changes_other_comparisons() {
+    let home=Home::new();
+    let s=home.open();
+    day(&s,DAY,"15:00","18:00",meeting());
+    let mut args=confirmed(json!({"title":"先約","date":DAY,"estimate_min":10,"requested_at":format!("{DAY}T15:20")}));
+    let saved=call(&s,"work_entry",args.clone());
+    assert!(saved["task"]["due"].is_null());
+    assert_eq!(call(&s,"work_entry",args.clone()),saved);
+    args["title"]=json!("二重");
+    reject(&s,"work_entry",args);
+    let v=compare(&s,&request());
+    assert_eq!(v["max_safe_min"],10);
+    assert_eq!(option(&v,"brief")["safe"],false);
+    assert!(option(&v,"brief")["uncertain"][0].as_str().unwrap().contains("5分超過"));
+    let before=call(&s,"work_portfolio",json!({}));
+    reject(&s,"work_entry",confirmed(json!({"title":"失敗","date":DAY,"requested_at":"25:60"})));
+    assert_eq!(before,call(&s,"work_portfolio",json!({})));
+}
+
+#[test]
+fn starting_a_just_registered_job_requires_the_same_planned_task_today() {
+    let home = Home::new();
+    let s = home.open();
+    let date = dayloop::util::today();
+    let add = |backlog| {
+        let entry = confirmed(json!({"title":"同じ仕事名","date":date,"backlog":backlog}));
+        call(&s, "work_entry", entry)["task"]["id"].as_str().unwrap().to_owned()
+    };
+    let first = add(true);
+    let second = add(false);
+    reject(&s, "start_task", json!({"id":first,"expected_plan_date":date}));
+    reject(&s, "start_task", json!({"id":second,"expected_plan_date":"2000-01-01"}));
+    assert!(s.get_task(&first).unwrap().plan_date.is_none());
+    assert_eq!(s.get_task(&second).unwrap().state.as_str(), "planned");
+    let args = json!({"id":second,"expected_plan_date":date});
+    assert_eq!(call(&s, "start_task", args.clone())["state"], "in_progress");
+    reject(&s, "start_task", args);
 }
 
 #[test]
@@ -289,6 +428,49 @@ fn stale_calendar_wait_and_changed_request_each_require_a_fresh_comparison() {
     assert_ne!(revised["revision"], latest["revision"]);
     assert_eq!(latest["baseline_late"], true);
     assert_eq!(version(&reader), before);
+}
+
+#[test]
+fn recording_a_reply_is_explicit_private_idempotent_and_separate_from_the_booking() {
+    let home = Home::new();
+    let s = home.open();
+    day(&s, DAY, "15:00", "18:00", meeting());
+    let r = request();
+    let view = compare(&s, &r);
+    let draft = option(&view, "brief")["draft"].as_str().unwrap();
+    let saved = call(&s, "work_accept", accept(&r, &view, "brief"));
+    let b = &saved["booking"];
+    assert!(b.get("draft").is_none());
+    let id = b["id"].as_str().unwrap();
+    let pending = call(&s, "work_portfolio", json!({}));
+    assert_eq!(pending["replies"][0]["id"], id);
+    assert!(pending["replies"][0]["recorded_at"].is_null());
+    let reader = home.sql();
+    let before = version(&reader);
+    let args = confirmed(json!({"id":id,"expected_revision":b["revision"]}));
+    for (key, bad) in [("id",json!(id[..8].to_string())),("expected_revision",json!(0)),
+        ("confirmed",json!(false)),("body",json!("非公開の追記"))] {
+        let mut wrong = args.clone();
+        wrong[key]=bad;
+        reject(&s,"work_reply_record",wrong);
+    }
+    assert_eq!(before,version(&reader));
+    let result = call(&s,"work_reply_record",args.clone());
+    assert_eq!(result["sent"],false);
+    let committed = version(&reader);
+    assert_eq!(result,call(&s,"work_reply_record",args.clone()));
+    reject(&s,"work_reply_record",confirmed(args));
+    assert_eq!(committed,version(&reader));
+    let latest = call(&s, "work_portfolio", json!({}));
+    assert!(latest["replies"][0]["recorded_at"].is_string());
+    assert_eq!(pending["tasks"],latest["tasks"]);
+    assert_eq!(pending["deliveries"],latest["deliveries"]);
+    for table in ["work_records","work_changes","work_operations"] {
+        let col=match table {"work_records"=>"data","work_changes"=>"after_data",_=>"payload || result"};
+        let leaked:i64=reader.query_row(&format!("SELECT COUNT(*) FROM {table} WHERE instr({col},?1)>0"),
+            [draft],|r|r.get(0)).unwrap();
+        assert_eq!(leaked,0);
+    }
 }
 
 #[test]
@@ -527,6 +709,9 @@ fn attaching_a_new_booking_keeps_its_own_due_date_and_updates_the_delivery_forec
     let (existing, _, due) = proposal(&s, "15:15", 45);
     let mut r = request();
     r["delivery_id"] = due["id"].clone();
+    r["expected_delivery_revision"] = json!(due["revision"].as_i64().unwrap()+1);
+    reject(&s, "work_compare", json!({"request":r}));
+    r["expected_delivery_revision"] = due["revision"].clone();
     r["due"] = json!("2099-01-06");
     let view = compare(&s, &r);
     assert_eq!(option(&view, "decline")["deadlines"][0]["finish"], "16:00");

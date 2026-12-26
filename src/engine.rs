@@ -229,6 +229,7 @@ pub fn candidate_json(c: &Candidate) -> Value {
         "created_at": c.created_at,
         "status": c.status,
         "age_days": age,
+        "entry":crate::work::entry::parsed_candidate(c),
         "stale": age >= CANDIDATE_STALE_DAYS,
     })
 }
@@ -280,6 +281,7 @@ pub fn today_view(store: &Store, date: &str) -> Result<Value> {
             "waiting_count": waiting,
             "events": events,
             "open_candidate_count": cands.len(),
+            "submission_checks": crate::work::submission_checks(store,date)?,
             "unclosed_days": unclosed,
         }),
     )?;
@@ -410,6 +412,7 @@ pub fn close_status_view(
             "date": date,
             "closed": status.closed,
             "already_closed": status.already_closed,
+            "submission_checks": crate::work::submission_checks(store,date)?,
             "closed_at": status.closed_at,
             "pending_count": status.pending_count(),
             "evaluated_at": status.evaluated_at,

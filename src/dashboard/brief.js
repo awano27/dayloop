@@ -19,7 +19,9 @@ function leadingDecision() {
   };
   const action=actions[q.kind];
   if(!action) return focus(data.next_task);
-  const extra=q.kind==='verify'?btn('delivery','仕事を関連付ける',q.id):
+  const check=q.kind==='verify'&&data.submission_checks.find(d=>d.id===q.id);
+  const extra=q.kind==='verify'?btn('delivery','仕事を関連付ける',q.id)+
+    (check?btn('delivery-check',check.follow_up?'確認日時と対応を変更':'あとで確認',q.id):''):
     ['delivery','wait','estimate','slot'].includes(q.kind)?btn('replan','時間配分を見る'):'';
   return `<section class="focus">
     <div class="eyebrow">${periodTitle[b.period]} ・ まず決めること</div>

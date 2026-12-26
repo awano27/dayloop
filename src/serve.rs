@@ -110,7 +110,7 @@ pub fn run(quiet: bool) -> Result<()> {
     loop {
         let cfg = config::load();
         let now = Local::now();
-        if let Err(e) = crate::reminders::tick(&reminders, &cfg.notify.method, now.to_utc()) {
+        if let Err(e) = crate::reminders::watch_tick(&reminders, &cfg.notify.method, now.to_utc()) {
             log_event(&format!("reminder error {e}"));
         }
         let due = due_phases(&cfg, &state, now);

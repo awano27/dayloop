@@ -133,7 +133,7 @@ fn seed(store: &Store) -> Result<()> {
         }),
     )?;
     store.add_candidate(
-        "仕様書の変更点をレビューする",
+        "今日16時までに仕様書の変更点をレビューする 30分",
         "sample",
         Some("sample:review"),
     )?;
