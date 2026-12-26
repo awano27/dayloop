@@ -42,6 +42,7 @@ pub fn list() -> Vec<Value> {
         tool("continue_waiting", "本人確認後、相手待ちを日誌に記録して未計画に戻す。持ち越し回数は変えない。", obj(&[
             ("id", str_id()), ("expected_links", json!({"type":"array","items":{"type":"object"},"description":"質問にある待ち相手と版番号の一覧をそのまま返す"})),
             ("confirmed", schema("boolean","本人の確認"))], &["id","expected_links","confirmed"])),
+        tool("reopen_task", "誤って完了にしたタスクを、完了前の状態（予定・進行中・未計画）に戻す。日誌の確定後と提出済みの仕事は戻せない。本人の訂正にだけ使う。", obj(&[("id", str_id())], &["id"])),
         tool("set_not_done", "タスクを未完了にする。reason は空にできない。", obj(&[("id", str_id()), ("reason", schema("string", "未完了の理由"))], &["id", "reason"])),
         tool("carry_over", "移動先省略時は元の日より後、かつ今日以降の最初の勤務日。3回持ち越し済みなら error=carry_blocked と question を返す。期限を変更するときは reschedule_due を付ける。", obj(&[("id", str_id()), ("reason", schema("string", "持ち越し理由")), ("to", schema("string", "持ち越し先 YYYY-MM-DD")), ("reschedule_due", schema("string", "新しい期限。付けると持ち越し回数をリセット"))], &["id", "reason"])),
         tool("drop_task", "タスクを取り下げる。reason は空にできない。", obj(&[("id", str_id()), ("reason", schema("string", "取り下げ理由"))], &["id", "reason"])),
@@ -253,6 +254,11 @@ fn call(store: &Store, name: &str, args: &Value) -> Result<Value> {
             let id = req_str(args, "id")?;
             let t =
                 store.transition(&id, State::Done, None, opt_str(args, "evidence").as_deref())?;
+            export_task(store, &t)?;
+            Ok(serde_json::to_value(t)?)
+        }
+        "reopen_task" => {
+            let t = store.reopen(&req_str(args, "id")?)?;
             export_task(store, &t)?;
             Ok(serde_json::to_value(t)?)
         }

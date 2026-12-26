@@ -300,6 +300,11 @@ pub(super) fn edit(store: &Store, v: &Value) -> Result<Value> {
     if let Some(message) = graph.errors.get(&task.id) {
         bail!("{message}");
     }
+    pause_running(store, &graph)?;
+    Ok(json!({"dependency":stored}))
+}
+
+fn pause_running(store: &Store, graph: &Graph) -> Result<()> {
     if let Some(active) = timing::running_id(store.connection())? {
         if graph
             .predecessors
@@ -310,7 +315,11 @@ pub(super) fn edit(store: &Store, v: &Value) -> Result<Value> {
             timing::stop(store.connection(), &active, "dependency")?;
         }
     }
-    Ok(json!({"dependency":stored}))
+    Ok(())
+}
+/// Stop the clock of a task whose predecessor is unfinished again.
+pub(crate) fn pause_blocked(store: &Store) -> Result<()> {
+    pause_running(store, &load(store)?)
 }
 
 #[cfg(test)]
