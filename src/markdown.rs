@@ -7,6 +7,23 @@ use crate::paths;
 use crate::store::{Store, CANDIDATE_STALE_DAYS};
 use crate::util::{days_since, hhmm};
 
+// Imported text is content. Keep it on its own row and prevent it from
+// introducing an editable task, section or a second identity on re-import.
+fn inline(s: &str) -> String {
+    s.replace(['\r','\n'], " ").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// Routine refreshes preserve historical journals, including hand edits.
+/// Explicit export and first closure deliberately use `export` instead.
+pub fn export_if_open(store: &Store, date: &str) -> Result<()> {
+    store.journal_refresh(|| {
+        if store.get_day(date)?.and_then(|day| day.closed_at).is_none() {
+            export(store, date)?;
+        }
+        Ok(())
+    })
+}
+
 pub fn export(store: &Store, date: &str) -> Result<std::path::PathBuf> {
     let day = store.get_day(date)?;
     let tasks = store.tasks_for_day(date)?;
@@ -25,8 +42,8 @@ pub fn export(store: &Store, date: &str) -> Result<std::path::PathBuf> {
                 "- {}-{} {}{}\n",
                 hhmm(&e.start),
                 hhmm(&e.end),
-                e.subject,
-                loc
+                inline(&e.subject),
+                inline(&loc)
             ));
         }
         out.push('\n');
@@ -44,17 +61,17 @@ pub fn export(store: &Store, date: &str) -> Result<std::path::PathBuf> {
     }
     for t in open {
         let mark = if t.state == State::InProgress { "着手中 " } else { "" };
-        out.push_str(&format!("- [ ] {mark}{}{} <!-- id:{} -->\n", t.title, meta(t), t.id));
+        out.push_str(&format!("- [ ] {mark}{}{} <!-- id:{} -->\n", inline(&t.title), meta(t), t.id));
     }
     for t in done {
-        out.push_str(&format!("- [x] {}{} <!-- id:{} -->\n", t.title, meta(t), t.id));
+        out.push_str(&format!("- [x] {}{} <!-- id:{} -->\n", inline(&t.title), meta(t), t.id));
     }
     for t in other {
-        let reason = t.state_reason.as_deref().unwrap_or("");
+        let reason = inline(t.state_reason.as_deref().unwrap_or(""));
         out.push_str(&format!(
             "- [-] {}: {}{} ({reason}) <!-- id:{} -->\n",
             t.state.label_ja(),
-            t.title,
+            inline(&t.title),
             meta(t),
             t.id
         ));
@@ -67,7 +84,7 @@ pub fn export(store: &Store, date: &str) -> Result<std::path::PathBuf> {
             let stale = if age >= CANDIDATE_STALE_DAYS { " **放置**" } else { "" };
             out.push_str(&format!(
                 "- {} （{}、{age}日前）{stale} <!-- cand:{} -->\n",
-                c.title, c.source, c.id
+                inline(&c.title), inline(&c.source), c.id
             ));
         }
     }
@@ -84,7 +101,7 @@ pub fn export(store: &Store, date: &str) -> Result<std::path::PathBuf> {
                 d.closed_at.as_deref().map(hhmm).unwrap_or("未")
             ));
             if let Some(n) = &d.retro_note {
-                out.push_str(&format!("- 振り返り: {n}\n"));
+                out.push_str(&format!("- 振り返り: {}\n", inline(n)));
             }
         }
         None => {
@@ -100,7 +117,7 @@ pub fn export(store: &Store, date: &str) -> Result<std::path::PathBuf> {
 fn meta(t: &crate::model::Task) -> String {
     let mut m = Vec::new();
     if let Some(d) = &t.due {
-        m.push(format!("期限 {d}"));
+        m.push(format!("期限 {}", inline(d)));
     }
     if t.carried_count > 0 {
         m.push(format!("持ち越し{}回", t.carried_count));
@@ -121,8 +138,9 @@ pub struct ImportReport {
 pub fn import(store: &Store, date: &str) -> Result<ImportReport> {
     let path = paths::day_md_path(date);
     let text = std::fs::read_to_string(&path)?;
-    let mut report = ImportReport { completed: 0, added: 0 };
     let mut in_tasks = false;
+    let mut completed_ids = Vec::new();
+    let mut additions = Vec::new();
     for raw in text.lines() {
         let line = raw.trim_end();
         if line.starts_with("## ") {
@@ -137,25 +155,23 @@ pub fn import(store: &Store, date: &str) -> Result<ImportReport> {
         let body = rest.get(2..).unwrap_or("").trim();
         let (title_part, id) = match body.find("<!-- id:") {
             Some(i) => {
-                let id = body[i + 8..].trim_end_matches("-->").trim().to_string();
+                let Some(end) = body[i + 8..].find("-->") else {
+                    anyhow::bail!("Markdown の task ID コメントが閉じていません: {line}");
+                };
+                let id = body[i + 8..i + 8 + end].trim().to_string();
                 (body[..i].trim().to_string(), Some(id))
             }
             None => (body.to_string(), None),
         };
         match (mark, id) {
-            ('x' | 'X', Some(id)) => {
-                let t = store.get_task(&id)?;
-                if t.state.is_open() {
-                    store.transition(&t.id, State::Done, None, Some("markdown"))?;
-                    report.completed += 1;
-                }
-            }
+            ('x' | 'X', Some(id)) if !id.is_empty() => completed_ids.push(id),
+            ('x' | 'X', _) => anyhow::bail!("完了行に task ID がありません: {line}"),
             (' ', None) if !title_part.is_empty() => {
-                store.add_task(&title_part, None, None, "manual", None, Some(date))?;
-                report.added += 1;
+                additions.push(title_part);
             }
             _ => {}
         }
     }
-    Ok(report)
+    let (completed, added) = store.apply_markdown_import(date, &completed_ids, &additions)?;
+    Ok(ImportReport { completed, added })
 }

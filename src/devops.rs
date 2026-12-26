@@ -97,9 +97,8 @@ pub fn fetch_sight(source_ref: &str) -> Option<Sight> {
     let (org, project, id) = parse_ref(source_ref)?;
     let token = token()?;
     let url = format!(
-        "https://dev.azure.com/{}/{}",
-        org_name(&org),
-        format!("{project}/_apis/wit/workitems/{id}?fields=System.State&api-version=7.1")
+        "https://dev.azure.com/{}/{project}/_apis/wit/workitems/{id}?fields=System.State&api-version=7.1",
+        org_name(&org)
     );
     let body = get(&url, &token).ok()?;
     sight_from_work_item(&body).ok()

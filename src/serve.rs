@@ -106,9 +106,13 @@ pub fn run(quiet: bool) -> Result<()> {
     let _ = std::fs::create_dir_all(paths::data_dir());
     log_event("serve started");
     let mut state = ServeState::load();
+    let reminders = Store::open()?;
     loop {
         let cfg = config::load();
         let now = Local::now();
+        if let Err(e) = crate::reminders::tick(&reminders, &cfg.notify.method, now.to_utc()) {
+            log_event(&format!("reminder error {e}"));
+        }
         let due = due_phases(&cfg, &state, now);
         for phase in due {
             run_phase(phase, &cfg, &mut state, now);
@@ -137,6 +141,7 @@ fn run_phase(phase: Phase, cfg: &Config, state: &mut ServeState, now: DateTime<L
                 ),
             );
             log_event(&sent.log_line());
+            if matches!(sent, notify::Sent::Failed) { return; }
             state.mark(phase, &date);
             let _ = state.save();
         }
@@ -158,7 +163,7 @@ fn execute(phase: Phase, date: &str) -> Result<Outcome> {
         Phase::Close => rituals::close_ritual(&store, &ui, date)?,
         Phase::Retro => rituals::retro_ritual(&store, &ui, date)?,
     };
-    if let Err(e) = crate::markdown::export(&store, date) {
+    if let Err(e) = crate::markdown::export_if_open(&store, date) {
         log_event(&format!("markdown export: {e}"));
     }
     Ok(out)
@@ -273,6 +278,7 @@ mod tests {
     fn cfg() -> Config {
         Config {
             schedule: Schedule {
+                work_start: "09:00".into(),
                 plan: "08:30".into(),
                 check: "13:00".into(),
                 close: "18:00".into(),
