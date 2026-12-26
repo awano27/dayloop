@@ -1,7 +1,7 @@
 'use strict';
 
 // Draft text is intentionally scoped to this tab and this page load.
-let todayLine='';
+let todayLine='', lineComposing=false;
 function todayEntry(first) {
   const tag=first?'section':'div';
   return `<${tag} class="today-entry${first?' first-entry':''}">
@@ -10,9 +10,10 @@ function todayEntry(first) {
     <div class="entry-line">
       <input id="today-line" autocomplete="off" maxlength="1000" value="${e(todayLine)}"
         placeholder="${first?'':'仕事を一文で追加　例　'}明日までに見積書を確認する 20分" aria-describedby="line-message">
-      <button type="button" data-do="preview-entry" class="primary" ${todayLine.trim()?'':'disabled'}>下書きを確認</button>
+      <button type="button" data-do="register-line" class="primary">登録</button>
     </div>
-    <small id="line-message" role="status">${closed()?'日誌は確定済みです。未計画に登録できます。':'内容を確認してから登録します。自動では開始しません。'}</small>
+    <div class="entry-help"><small id="line-message" role="status">${closed()?'日誌は確定済みです。未計画に登録します。':'Enter でも登録。開始はしません。'}</small>
+      ${btn('preview-entry','下書きを確認','','plain')}</div>
     <div id="held-entries"></div>
   </${tag}>`;
 }
@@ -21,40 +22,124 @@ function bindTodayEntry() {
   const line=$('today-line');
   if(!line) return;
   renderHeldEntries();
-  const preview=line.nextElementSibling,message=$('line-message');
+  const register=line.nextElementSibling,message=$('line-message');
+  const buttons=[register,line.closest('.today-entry').querySelector('[data-do=preview-entry]')];
+  const enable=()=>buttons.forEach(b=>{b.disabled=!todayLine.trim();});
+  enable();
   const help=message.textContent;
-  let composing=false;
-  line.addEventListener('compositionstart',()=>{composing=true;});
-  line.addEventListener('compositionend',()=>{composing=false;});
+  lineComposing=false;
+  line.addEventListener('compositionstart',()=>{lineComposing=true;});
+  line.addEventListener('compositionend',()=>{lineComposing=false;});
+  line.addEventListener('restored',enable);
   line.oninput=()=>{
     todayLine=line.value;
-    preview.disabled=!todayLine.trim();
+    if(lineFlow?.fromLine!==todayLine) lineFlow=null;
+    enable();
     message.className='';
     message.textContent=help;
   };
   line.onkeydown=event=>{
-    if(event.key!=='Enter'||event.isComposing||composing||event.keyCode===229) return;
+    if(event.key!=='Enter'||event.isComposing||lineComposing||event.keyCode===229) return;
     event.preventDefault();
-    if(!event.repeat&&!preview.disabled) preview.click();
+    if(!event.repeat&&!register.disabled) register.click();
   };
 }
 
+// A retry of an untouched line must reuse its receipt, or a lost reply would
+// register it twice. Editing the line starts a new registration.
+let lineFlow=null, undoable=null;
+function flowForLine(text) {
+  if(lineFlow?.fromLine!==text||lineFlow.date!==data.date) lineFlow=newFlow({fromLine:text});
+  return lineFlow;
+}
+function lineProblem(err) {
+  $('line-message').textContent=err.message;
+  $('line-message').className='danger';
+  $('today-line').focus();
+}
+function openDraft(draft) {
+  const flow=flowForLine(draft.fromLine);
+  if(draft.kind==='wait') newWait('',draft,flow); else newTask(draft,flow);
+}
+const heldLine = text => [...heldEntries.values()].find(frame=>frame.flow.fromLine===text);
 async function previewEntry() {
   const line=$('today-line'),text=line.value;
   if(!text.trim()) return;
-  const held=[...heldEntries.values()].find(frame=>frame.flow.fromLine===text);
-  if(held) return restoreEntry(held);
+  if(heldLine(text)) return restoreEntry(heldLine(text));
   try {
     const draft=await api('parse_entry',{text});
     if(!line.isConnected||text!==line.value) return;
     draft.fromLine=text;
-    if(draft.kind==='wait') newWait('',draft); else newTask(draft);
+    openDraft(draft);
   } catch(err) {
-    if(!line.isConnected||line.value!==text) return;
-    $('line-message').textContent=err.message;
-    $('line-message').className='danger';
-    line.focus();
+    if(line.isConnected&&line.value===text) lineProblem(err);
   }
+}
+function setLine(text) {
+  todayLine=text;
+  const line=$('today-line');
+  if(!line) return;
+  line.value=text;
+  line.dispatchEvent(new Event('restored'));
+}
+// The line empties at once, so the next task can be typed while this one is saved.
+async function registerLine() {
+  const text=$('today-line').value;
+  if(!text.trim()) return;
+  if(heldLine(text)) return restoreEntry(heldLine(text));
+  const giveBack=()=>setLine(todayLine.trim()?text+' '+todayLine:text);
+  setLine('');
+  let draft;
+  try { draft=await api('parse_entry',{text}); }
+  catch(err) { giveBack(); return lineProblem(err); }
+  draft.fromLine=text;
+  // Only a plain task needs no second look. Anything uncertain opens the draft.
+  if(draft.kind!=='task'||draft.timing_note||draft.title.length>250) {
+    giveBack();
+    return openDraft(draft);
+  }
+  const flow=flowForLine(text), backlog=closed();
+  const args={title:draft.title,estimate_min:draft.estimate_min??null,due:draft.due||null,requested_at:draft.requested_at||null,
+    backlog,date:flow.date,op_id:flow.id,confirmed:true};
+  const read=[draft.estimate_min?draft.estimate_min+'分':'見積なし',draft.due?dueText(draft.due):'',
+    draft.requested_at?'回答希望 '+fmt(draft.requested_at):'',
+    !backlog&&data.capacity.calendar_status==='off'?'今日は休業日です':''].filter(Boolean).join('　');
+  let saved=false;
+  const save=()=>change('work_entry',args,`「${draft.title}」を${backlog?'未計画に':''}登録しました　${read}`,result=>{
+    saved=true;
+    lineFlow=null;
+    undoable={id:flow.id,text,task:result.task.id};
+  },btn('undo-entry','取り消す',flow.id));
+  try { await save().catch(err=>err.unknown?save():Promise.reject(err)); }
+  catch(err) {
+    if(!saved) giveBack();
+    throw err;
+  }
+  focusLine();
+}
+function focusLine() {
+  const line=$('today-line');
+  if(!line||document.activeElement===line) return;
+  line.focus({preventScroll:true});
+  line.setSelectionRange(line.value.length,line.value.length);
+}
+async function undoEntry(id) {
+  const entry=undoable?.id===id?undoable:null;
+  const taken=()=>{
+    if(entry&&!todayLine.trim()) setLine(entry.text);
+    undoable=null;
+  };
+  try { await change('undo_entry',{op_id:id},'登録を取り消しました',taken); }
+  catch(err) {
+    await refresh();
+    if(!entry||task(entry.task)) {
+      const lost=err instanceof TypeError||err instanceof SyntaxError;
+      return notify(lost?'登録を取り消せませんでした。もう一度お試しください。':err.message,true,lost?btn('undo-entry','取り消す',id):'');
+    }
+    taken();
+    notify('登録を取り消しました');
+  }
+  focusLine();
 }
 function clearTodayLine(draft) {
   if(!draft.fromLine||draft.fromLine!==todayLine) return;
@@ -79,6 +164,7 @@ function renderHeldEntries() {
 }
 function finishEntry(flow) {
   heldEntries.delete(flow.id);
+  if(lineFlow?.id===flow.id) lineFlow=null;
   clearTodayLine(flow);
   renderHeldEntries();
   entryFrame=null;

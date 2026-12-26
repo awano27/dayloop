@@ -72,6 +72,49 @@ pub(super) fn register(store: &Store, v: &Value) -> Result<Value> {
     Ok(json!({"task":t,"requested_at":v["requested_at"]}))
 }
 
+/// Take back a registration made by mistake. Dropping the task would count it in
+/// the weekly review, so the row goes away, but only while nothing else knows it.
+pub(crate) fn undo(store: &Store, op_id: &str) -> Result<Value> {
+    let day = store.write_atomic(|| {
+        let conn = store.connection();
+        let saved: Option<String> = conn
+            .query_row(
+                "SELECT result FROM work_operations WHERE op_id=?1 AND json_extract(payload,'$[0]')='work_entry'",
+                [op_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let saved: Value = serde_json::from_str(&saved.context("取り消せる登録がありません")?)?;
+        let id = text(&saved["task"], "id")?;
+        let exists: bool =
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1)", [id], |r| r.get(0))?;
+        ensure!(exists, "この登録は取り消し済みです");
+        let t = exact_task(store, id)?;
+        let used: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM work_intervals WHERE task_id=?1)
+              OR EXISTS(SELECT 1 FROM work_records WHERE kind<>'request_time' AND (id=?1 OR instr(data,?1)))
+              OR EXISTS(SELECT 1 FROM commitments WHERE instr(data,?1))
+              OR EXISTS(SELECT 1 FROM tasks WHERE carried_from=?1)
+              OR EXISTS(SELECT 1 FROM candidates WHERE task_id=?1)",
+            [id],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            json!(t) == saved["task"] && !used,
+            "登録後に変更や関連付けがあるため取り消せません。不要なら「操作」から取り下げてください"
+        );
+        conn.execute("DELETE FROM work_records WHERE kind='request_time' AND id=?1", [id])?;
+        conn.execute("DELETE FROM tasks WHERE id=?1", [id])?;
+        Ok(t.plan_date)
+    })?;
+    let mut result = json!({"undone":true});
+    if day.is_some_and(|d| crate::markdown::export_if_open(store, &d).is_err()) {
+        result["journal_warning"] =
+            json!("登録は取り消しましたが、日誌は更新できませんでした。保存先を確認し、日誌を再出力してください。");
+    }
+    Ok(result)
+}
+
 pub(crate) fn parsed_candidate(candidate: &crate::model::Candidate) -> Option<Value> {
     let received = DateTime::parse_from_rfc3339(&candidate.created_at)
         .ok()?

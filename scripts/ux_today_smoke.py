@@ -1,7 +1,7 @@
 """Exercise daily one-step actions, undo, browser history and unsaved text. Local synthetic data only."""
 import argparse
 import tempfile
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
@@ -50,7 +50,8 @@ def one_step_and_undo(ledger, browser, shots):
         assert state(tab, title) == "done"
         expect(tab.locator("#status")).to_contain_text(title)
         fits(tab, "today-undo", shots)
-        click(tab, "#status [data-do=reopen]")
+        row(tab, title).locator("[data-do=reopen]").click()
+        ready(tab)
         assert state(tab, title) == "planned"
         expect(row(tab, title).locator("[data-do=done]")).to_be_visible()
 
@@ -82,20 +83,10 @@ def repeated_click_and_keyboard(ledger, browser, shots):
         tab.wait_for_timeout(700)
         assert [state(tab, t) for t in TASKS].count("done") == 1
         click(tab, "#status [data-do=reopen]")
-        # The next row slides under the pointer after a completion.
         row(tab, TASKS[0]).locator("[data-do=done]").dblclick(delay=20)
         ready(tab)
         tab.wait_for_timeout(700)
         assert [state(tab, t) for t in TASKS] == ["done"] + ["planned"] * 3
-        box = row(tab, TASKS[1]).locator("[data-do=done]").bounding_box()
-        tab.mouse.click(box["x"] + 12, box["y"] + 12)
-        ready(tab)
-        assert [state(tab, t) for t in TASKS].count("done") == 1
-        tab.wait_for_timeout(1000)
-        for _ in range(2):
-            tab.mouse.click(box["x"] + 12, box["y"] + 12, click_count=1)
-            tab.wait_for_timeout(120)
-        assert [state(tab, t) for t in TASKS].count("done") == 2
 
         row(tab, TASKS[3]).locator("[data-do=done]").focus()
         for _ in range(4):
@@ -103,9 +94,8 @@ def repeated_click_and_keyboard(ledger, browser, shots):
             tab.wait_for_timeout(120)
         tab.keyboard.up("Enter")
         ready(tab)
-        assert [state(tab, t) for t in TASKS].count("done") == 3
+        assert [state(tab, t) for t in TASKS].count("done") == 2
         expect(row(tab, TASKS[2]).locator("[data-do=edit-task]")).to_be_focused()
-        show_done(tab)
         row(tab, TASKS[3]).locator("[data-do=reopen]").focus()
         tab.keyboard.press("Enter")
         ready(tab)
@@ -127,6 +117,238 @@ def repeated_click_and_keyboard(ledger, browser, shots):
         row(tab, TASKS[2]).locator("[data-do=start]").dblclick(delay=20)
         tab.wait_for_timeout(300)
         assert tab.evaluate("data.timing.running?.title") == TASKS[2]
+
+
+def rows_stay_while_ticking(ledger, browser, shots):
+    long = "来期の予算案について各部門の要望を取りまとめて役員会議に向けた説明資料を作成する"
+    titles = [TASKS[0], long, *TASKS[1:]]
+    for title in titles:
+        ledger.cli("add", title, "--estimate", "20")
+    with ledger.screen(browser) as tab:
+        begin(tab)
+        for width in (1280, 900, 390):
+            tab.set_viewport_size({"width": width, "height": 800})
+            row(tab, titles[0]).evaluate("r=>r.scrollIntoView({block:'center'})")
+            spots = {}
+            for title in titles:
+                box = row(tab, title).locator("[data-do=done]").bounding_box()
+                spots[title] = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+            for count, title in enumerate(titles, 1):
+                tab.mouse.click(*spots[title])
+                ready(tab)
+                assert [t for t in titles if state(tab, t) == "done"] == titles[:count], (width, title)
+                tab.mouse.click(*spots[title])
+                ready(tab)
+            expect(tab.locator("#done-tasks")).to_have_count(0)
+            fits(tab, f"ticked-{width}", shots)
+            page(tab, "wait")
+            page(tab, "today")
+            expect(tab.locator("#done-tasks > summary")).to_contain_text(f"{len(titles)}件")
+            for title in titles:
+                show_done(tab)
+                row(tab, title).locator("[data-do=reopen]").click()
+                ready(tab)
+            click(tab, "#refresh")
+
+
+def one_line_registration(ledger, browser, shots):
+    with ledger.screen(browser) as tab:
+        begin(tab)
+        line, count = tab.locator("#today-line"), lambda: tab.evaluate("data.tasks.length")
+        text = "明日までに見積書を確認する 20分"
+        for number in (1, 2):
+            line.fill(text)
+            line.focus()
+            for _ in range(4):
+                tab.keyboard.down("Enter")
+                tab.wait_for_timeout(100)
+            tab.keyboard.up("Enter")
+            ready(tab)
+            expect(tab.locator("#editor")).to_be_hidden()
+            assert count() == number
+            expect(line).to_have_value("")
+            expect(line).to_be_focused()
+        saved = tab.evaluate("data.tasks[0]")
+        assert (saved["title"], saved["estimate_min"], saved["state"], saved["due"]) == (
+            "見積書を確認する", 20, "planned", str(date.today() + timedelta(days=1)))
+        expect(tab.locator("#status")).to_contain_text("20分　明日期限")
+        fits(tab, "line-registered", shots)
+        click(tab, "#status [data-do=undo-entry]")
+        assert count() == 1
+        expect(line).to_have_value(text)
+
+        for unsure in ("明日午前中に契約書を確認する 20分", "田中さんに図面を依頼した。明日15時に確認", "あ" * 251):
+            line.fill(unsure)
+            tab.wait_for_timeout(700)
+            click(tab, "[data-do=register-line]")
+            expect(tab.locator("#editor")).to_be_visible()
+            click(tab, "#fields [data-do=discard-entry]")
+            expect(tab.locator("#editor")).to_be_hidden()
+        assert count() == 1
+
+
+def lose_replies(tab, action, times):
+    """The server handles the request, then the browser never hears back."""
+    lost = []
+
+    def lose(route):
+        if route.request.method == "POST" and route.request.post_data_json["action"] == action and len(lost) < times:
+            lost.append(route.fetch().status)
+            return route.abort()
+        route.fallback()
+
+    tab.route("**/api", lose)
+    return lost
+
+
+def registration_survives_lost_replies(ledger, browser, shots):
+    with ledger.screen(browser) as tab:
+        begin(tab)
+        line, count = tab.locator("#today-line"), lambda: tab.evaluate("data.tasks.length")
+        status = tab.locator("#status")
+        lost = lose_replies(tab, "work_entry", 1)
+        line.fill("一度だけ途切れる登録 10分")
+        click(tab, "[data-do=register-line]")
+        expect(status).to_contain_text("登録しました")
+        assert lost == [200] and count() == 1
+
+        lost = lose_replies(tab, "work_entry", 2)
+        line.fill("日報を書く 10分")
+        click(tab, "[data-do=register-line]")
+        expect(status).to_contain_text("保存結果を確認できません")
+        expect(line).to_have_value("日報を書く 10分")
+        assert lost == [200, 200]
+        # Changing the draft cannot rewrite what is already saved.
+        click(tab, "[data-do=preview-entry]")
+        tab.locator("#fields [name=min]").fill("30")
+        click(tab, "#submit")
+        expect(tab.locator("#warning, #status").filter(has_text="登録済みです").first).to_be_visible()
+        click(tab, "#fields [data-do=discard-entry]")
+        click(tab, "#refresh")
+        assert count() == 2
+        line.fill("")
+        # The same words typed again are a new task, not the old receipt.
+        line.fill("日報を書く 10分")
+        line.press("Enter")
+        ready(tab)
+        assert count() == 3
+
+        lost = lose_replies(tab, "undo_entry", 1)
+        click(tab, "#status [data-do=undo-entry]")
+        expect(status).to_have_text("登録を取り消しました")
+        assert lost == [200] and count() == 2
+        expect(line).to_have_value("日報を書く 10分")
+
+
+def undo_refuses_used_tasks(ledger, browser, shots):
+    refuse = "id=>api('undo_entry',{op_id:id}).then(()=>'',error=>error.message)"
+    with ledger.screen(browser) as tab:
+        begin(tab)
+        line = tab.locator("#today-line")
+        receipts = {}
+        for title in ("開始する仕事", "先行する仕事", "後の仕事"):
+            line.fill(title + " 10分")
+            line.press("Enter")
+            ready(tab)
+            receipts[title] = tab.locator("#status [data-do=undo-entry]").get_attribute("data-id")
+        row(tab, "開始する仕事").locator("[data-do=start]").click()
+        ready(tab)
+        # Neither task row changes here: only the dependency record names them.
+        tab.evaluate("""()=>{
+          const id=title=>data.tasks.find(t=>t.title===title).id;
+          return api('work_dependency',{task_id:id('後の仕事'),predecessor_ids:[id('先行する仕事')],continuous:false,
+            expected_revision:0,evidence:'順番を確認',confirmed:true,op_id:'dependency-test'});
+        }""")
+        for title, receipt in receipts.items():
+            assert "取り消せません" in tab.evaluate(refuse, receipt), title
+        assert "取り消せる登録がありません" in tab.evaluate(refuse, "dependency-test")
+        click(tab, "#refresh")
+        assert tab.evaluate("data.tasks.length") == 3
+
+
+def typing_continues_while_saving(ledger, browser, shots):
+    with ledger.screen(browser) as tab:
+        begin(tab)
+        line = tab.locator("#today-line")
+        for delay in (15, 60, 120):
+            line.fill(f"先の仕事{delay} 10分")
+            line.press("Enter")
+            tab.keyboard.type("abcdefghij", delay=delay)
+            ready(tab)
+            expect(line).to_have_value("abcdefghij")
+            expect(line).to_be_focused()
+        assert tab.evaluate("data.tasks.length") == 3
+
+        # A refresh that lands during a Japanese conversion must wait for it.
+        line.fill("")
+        line.focus()
+        ime = tab.context.new_cdp_session(tab)
+        ime.send("Input.imeSetComposition", {"text": "しりょう", "selectionStart": 4, "selectionEnd": 4})
+        tab.evaluate("()=>{window.field=document.getElementById('today-line');window.done=false;refresh().then(()=>{window.done=true;});}")
+        tab.wait_for_timeout(500)
+        assert tab.evaluate("!window.done&&window.field.isConnected")
+        ime.send("Input.insertText", {"text": "資料"})
+        tab.wait_for_function("window.done")
+        expect(line).to_have_value("資料")
+        expect(line).to_be_focused()
+
+
+def second_click_hits_nothing(ledger, browser, shots):
+    with ledger.screen(browser) as tab:
+        begin(tab)
+        tab.set_viewport_size({"width": 1280, "height": 800})
+        line = tab.locator("#today-line")
+
+        def twice(target):
+            box = target.bounding_box()
+            spot = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+            tab.mouse.click(*spot)
+            tab.wait_for_timeout(200)
+            tab.mouse.click(*spot)
+            ready(tab)
+            tab.wait_for_timeout(200)
+            expect(tab.locator("#editor")).to_be_hidden()
+            return spot
+
+        line.fill("最初の仕事 10分")
+        twice(tab.locator("[data-do=register-line]"))
+        assert tab.evaluate("data.tasks.length") == 1
+        tab.set_viewport_size({"width": 390, "height": 800})
+        for number in range(6):
+            line.fill(f"既存の仕事{number} 10分")
+            line.press("Enter")
+            ready(tab)
+        undo = tab.locator("#status [data-do=undo-entry]")
+        # Put a start button exactly under the undo button.
+        tab.evaluate("""()=>{
+          const at=document.querySelector('#status [data-do=undo-entry]').getBoundingClientRect();
+          const start=document.querySelectorAll('.item.task [data-do=start]')[2].getBoundingClientRect();
+          scrollBy({top:start.top+start.height/2-at.top-at.height/2,behavior:'instant'});
+        }""")
+        x, y = twice(undo)
+        assert tab.evaluate("data.tasks.length") == 6
+        assert tab.evaluate("data.tasks.every(t=>t.state==='planned')")
+
+
+def running_task_has_one_clock(ledger, browser, shots):
+    add_tasks(ledger)
+    with ledger.screen(browser) as tab:
+        begin(tab)
+        row(tab, TASKS[0]).locator("[data-do=start]").click()
+        ready(tab)
+        expect(tab.locator(".focus h2")).to_have_text(TASKS[0])
+        expect(tab.locator("#body [data-do=timing-pause]")).to_have_count(1)
+        running = row(tab, TASKS[0])
+        expect(running).to_contain_text("進行中")
+        expect(running.locator("[data-do=timing-pause]")).to_have_count(0)
+        click(tab, ".focus [data-do=timing-pause]")
+        expect(tab.locator("#body [data-do=timing-start]")).to_have_count(1)
+        # A second started task is not in the card, so its row keeps the control.
+        row(tab, TASKS[2]).locator("[data-do=start]").click()
+        ready(tab)
+        for title in (TASKS[0], TASKS[2]):
+            in_card = tab.locator(".focus h2").inner_text() == title
+            expect(row(tab, title).locator("[data-do^=timing-]")).to_have_count(0 if in_card else 1)
 
 
 def blocked_tasks_have_no_shortcut(ledger, browser, shots):
@@ -226,6 +448,8 @@ def narrow_panels_fold(ledger, browser, shots):
     with ledger.screen(browser, "demo", width=390) as tab:
         ledger.attach_demo()
         folded = tab.evaluate("document.documentElement.scrollHeight")
+        text = row(tab, "見積書を確認する").locator(".title").bounding_box()
+        assert text["width"] > 270, text
         fits(tab, "today-folded", shots)
         for name, brief in (("progress", "2 / 4"), ("wait", "ほかになし"), ("calendar", "予定 1件"), ("inbox", "候補 1件")):
             panel = tab.locator(f"#{name}-panel")
@@ -349,15 +573,17 @@ def narrow(ledger, browser, shots):
         for button in tab.locator(".item.task button").all():
             box = button.bounding_box()
             assert box["x"] >= 0 and box["x"] + box["width"] <= 390, box
-        row(tab, TASKS[3]).locator("[data-do=done]").click()
+        tab.locator(".focus [data-do=done]").click()
         ready(tab)
-        assert state(tab, TASKS[3]) == "done"
+        expect(tab.locator("#status [data-do=reopen]")).to_be_visible()
         toast = tab.locator("#status").bounding_box()
         assert toast["width"] > 300 and toast["x"] >= 0 and toast["x"] + toast["width"] <= 390, toast
         fits(tab, "today-narrow", shots)
 
 
-CASES = [one_step_and_undo, repeated_click_and_keyboard, blocked_tasks_have_no_shortcut,
+CASES = [one_step_and_undo, repeated_click_and_keyboard, rows_stay_while_ticking,
+         one_line_registration, registration_survives_lost_replies, undo_refuses_used_tasks,
+         typing_continues_while_saving, second_click_hits_nothing, running_task_has_one_clock, blocked_tasks_have_no_shortcut,
          one_place_for_a_submission, tasks_come_early, compact_guidance,
          folded_panels_report_trouble, narrow_panels_fold, refresh_keeps_an_opened_panel, menu_groups, history_and_reload, unsaved_text, narrow]
 

@@ -80,6 +80,7 @@ fn handle(store: &Store, action: &str, args: &Value) -> Result<Value> {
             let until = reminders::snooze(store, None, minutes, chrono::Utc::now())?;
             Ok(json!({"until":until}))
         }
+        "undo_entry" => crate::work::entry::undo(store, args["op_id"].as_str().context("登録を指定してください")?),
         "closure" => engine::close_view(store, &util::resolve_date(args["date"].as_str())?),
         "close" => {
             let date = util::resolve_date(args["date"].as_str())?;

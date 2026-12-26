@@ -83,7 +83,7 @@ progress::-webkit-progress-bar { background:#ebefe9 }
 progress::-webkit-progress-value { background:#278161; border-radius:6px }
 .item { display:flex; gap:12px; align-items:center; padding:15px 0; border-bottom:1px solid #e8ede8; flex-wrap:wrap }
 .item.task { padding:11px 0; gap:10px }
-.item.task.done { padding-block:7px }
+#done-tasks .item.task { padding-block:7px }
 .check { flex:none; width:24px; height:24px; border-radius:50%; display:inline-flex; align-items:center; justify-content:center }
 .check svg { width:16px; height:16px; stroke-width:2.5 }
 .item button.check { padding:0; border:1.5px solid #8ba598; color:transparent; position:relative }
@@ -134,7 +134,9 @@ progress::-webkit-progress-value { background:#278161; border-radius:6px }
 .entry-line { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:9px }
 .entry-line #today-line { margin:0; min-width:0; color:var(--ink); background:white }
 div.today-entry { padding-bottom:10px; border-bottom:1px solid #e8ede8; position:relative }
-.today-entry small { display:block; margin-top:7px }
+.today-entry small { display:block }
+.entry-help { display:flex; justify-content:space-between; align-items:center; gap:12px; margin-top:3px }
+.entry-help button { flex:none; font-size:13px }
 .first-entry { background:#123f35; color:white; border-color:#123f35 }
 .first-entry h2 { font-size:22px }
 .first-entry button.plain { color:#c3f1d3 }
@@ -146,7 +148,6 @@ div.today-entry { padding-bottom:10px; border-bottom:1px solid #e8ede8; position
 #held-entries button { overflow-wrap:anywhere; text-align:left }
 .first-entry #held-entries button:not(.plain) { color:var(--green) }
 @media(max-width:560px) {
-  .entry-line { grid-template-columns:minmax(0,1fr) }
   .entry-line #today-line { font-size:16px }
   .first-entry h2 { font-size:19px }
 }
@@ -179,6 +180,7 @@ fieldset label { margin:7px 0 }
 .cols label { margin:6px 0 }
 footer { justify-content:flex-end; margin-top:22px }
 #status { position:fixed; z-index:10; bottom:28px; left:50%; transform:translateX(-50%); padding:12px 22px; background:#102f28; color:#fff; border-radius:12px; box-shadow:0 4px 18px #071a1633; width:max-content; max-width:min(90vw,640px); overflow-wrap:anywhere }
+#status:not(.error):not(:has(button)) { pointer-events:none }
 #status:has(button) { display:flex; align-items:center; gap:16px; padding-block:8px }
 #status button { background:none; border-color:#ffffff66; color:#fff; padding:6px 12px; flex:none }
 #status.error { background:#912c22 }
@@ -288,6 +290,10 @@ dialog:has(#impact) { width:min(1030px,96vw) }
   .focus>:is(.eyebrow,h2,p) { grid-column:1 }
   .focus>:is(.row,button) { grid-column:2; grid-row:1/4; margin:0 }
   .focus .row { flex-direction:column; align-items:stretch; flex-wrap:nowrap }
+}
+@media(max-width:560px) {
+  .item.task:has(.wait-line)>.title { flex-basis:calc(100% - 40px) }
+  .item.task:has(.wait-line)>.title+* { margin-left:34px }
 }
 @media(max-width:730px) {
   .fold { padding-block:14px }

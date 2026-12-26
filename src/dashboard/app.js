@@ -57,6 +57,7 @@ window.addEventListener('popstate',event=>{
 });
 async function showPage(id) {
   registration=null; latestReply=null;
+  releaseRows();
   goTo(id);
   await refresh();
   window.scrollTo(0,0);
@@ -183,8 +184,13 @@ async function change(action,args,message,onSaved,undo='') {
   let result;
   try { result=await api(action,args); }
   catch(err) {
-    if(args.op_id?.startsWith('entry-')&&(err instanceof TypeError||err instanceof SyntaxError)) {
-      throw Error('保存結果を確認できません。別の入力に切り替えず、同じ内容でもう一度登録してください。重複して登録されません。');
+    if(action!=='undo_entry'&&args.op_id?.startsWith('entry-')) {
+      if(err instanceof TypeError||err instanceof SyntaxError) {
+        throw Object.assign(Error('保存結果を確認できません。別の入力に切り替えず、同じ内容でもう一度登録してください。重複して登録されません。'),{unknown:true});
+      }
+      if(err.message.startsWith('同じ操作ID')) {
+        throw Error('変更前の内容で登録済みです。入力を破棄して画面を更新し、一覧の「操作」から直してください。');
+      }
     }
     throw err;
   }
@@ -235,10 +241,23 @@ async function refresh(auto=false) {
   else if(page==='rules') body=rulesPage(await api('learned_rules'));
   else if(page==='settings') body=settingsPage(await api('history'));
   else body={today:todayPage,inbox:inboxPage,wait:waitPage}[page]();
+  if(lineComposing&&$('today-line')) {
+    // Replacing the field would drop the conversion in progress.
+    await new Promise(done=>$('today-line').addEventListener('compositionend',()=>setTimeout(done),{once:true}));
+    if(auto&&(busy||$('editor').open)) return;
+  }
   if(n===serial) {
+    const line=document.activeElement?.id==='today-line'?document.activeElement:null;
+    const caret=line&&[line.selectionStart,line.selectionEnd];
     $('nav').innerHTML=navHTML;
     $('body').innerHTML=(page==='today'?'':registrationPanel()+replyPanel(true))+body;
+    if($('today-line')) $('today-line').value=todayLine;
     bindTodayEntry();
+    keepRowHeights();
+    if(caret&&$('today-line')) {
+      $('today-line').focus({preventScroll:true});
+      $('today-line').setSelectionRange(...caret);
+    }
   }
 }
 const updates = () => data.questions.filter(q=>q.kind==='commitment_update');
@@ -251,7 +270,7 @@ function waitLine(link) {
   const missing=link.missing_items?.length?`（未回答 ${link.missing_items.join('、')}）`:'';
   return `<button type="button" class="wait-line" data-do="promise" data-id="${e(link.id)}">相手待ち　${e(link.counterparty)} / ${e(link.request)}${e(missing)}${link.next_check?` ・ ${isDue(link)?'確認時刻を過ぎています':'確認'} ${e(fmt(link.next_check))}`:''}&nbsp;›</button>`;
 }
-function taskItem(t) {
+function taskItem(t,clockAbove=false) {
   const open=isOpen(t), waiting=open && isBlocked(t);
   const job=data.brief.jobs[t.id];
   const paused=data.resumes.items.some(r=>r.id===t.id);
@@ -260,7 +279,7 @@ function taskItem(t) {
   const ready=open&&!waiting&&!dependent&&!job;
   const startable=ready&&!paused&&t.state==='planned'&&data.capacity.calendar_status!=='off';
   const answered=data.brief.checks[t.id]?.answered;
-  return `<div class="item task ${t.state==='done'?'done':''}">
+  return `<div class="item task ${t.state==='done'?'done':''}" data-task="${e(t.id)}">
     ${ready?`<button type="button" class="check" data-do="done" data-id="${e(t.id)}" aria-label="「${e(t.title)}」を完了にする" title="完了にする">${icon('check')}</button>`:
       `<span class="check${open?' held':''}" aria-hidden="true">${t.state==='done'?icon('check'):open?icon(job?'jobs':'wait'):''}</span>`}
     <div class="title"><strong>${e(t.title)}</strong><small class="${open && t.due && t.due<data.date?'danger':''}">${e(taskMeta(t))}</small>
@@ -268,7 +287,7 @@ function taskItem(t) {
     ${job?btn('jobs-open','AI依頼 ・ '+jobStates[job.state],job.id,'plain'):links.length||startable&&!answered?'':badge(waiting?'相手待ち':dependent?'先行作業あり':paused?'中断中':answered?'日中確認済み':states[t.state],waiting||!!dependent)}
     ${startable?btn('start','開始',t.id):''}
     ${links.length===1?btn('reply','返答あり',links[0].id):links.length?btn('page','返答を確認','wait'):''}
-    ${open&&t.state==='in_progress'&&!waiting&&!dependent?clockButton(t):''}
+    ${open&&t.state==='in_progress'&&!waiting&&!dependent&&!clockAbove?clockButton(t):''}
     ${open?btn('edit-task','操作',t.id):
       (replyDrafts.has(t.id)?btn('reply-open','返信案を開く',t.id):'')+
       (t.state==='done'&&!closed()?btn('reopen','元に戻す',t.id,'plain'):'')}</div>`;
@@ -334,9 +353,30 @@ function replanDialog() {
     <small>選んで記録するまで予定は変わりません。</small>`,'',null);
 }
 const opened=new Map();
+// Rows stay where they are while the user ticks them off, until the page is shown again.
+let rowOrder=[];
+const heldDone=new Map();
+function holdRows(id) {
+  const rows=[...document.querySelectorAll('[data-task]')].filter(row=>!row.closest('details'));
+  rowOrder=rows.map(row=>row.dataset.task);
+  const row=rows.find(r=>r.dataset.task===id);
+  if(row) heldDone.set(id,row.offsetHeight);
+}
+function keepRowHeights() {
+  for(const row of document.querySelectorAll('.item.task.done')) {
+    if(heldDone.has(row.dataset.task)) row.style.minHeight=heldDone.get(row.dataset.task)+'px';
+  }
+}
+function releaseRows() {
+  rowOrder=[]; heldDone.clear();
+}
+function byHeldRow(a,b) {
+  const place=t=>rowOrder.includes(t.id)?rowOrder.indexOf(t.id):rowOrder.length;
+  return place(a)-place(b);
+}
 function doneTasks(ts) {
   if(!ts.length) return '';
-  return `<details id="done-tasks" ${opened.get('done-tasks')?'open':''}><summary>完了　${ts.length}件</summary>${ts.map(taskItem).join('')}</details>`;
+  return `<details id="done-tasks" ${opened.get('done-tasks')?'open':''}><summary>完了　${ts.length}件</summary>${ts.map(t=>taskItem(t)).join('')}</details>`;
 }
 // Narrow windows fold these panels, so the brief must say whatever needs attention.
 function foldPanel(id,title,brief,action,body,attention=false) {
@@ -359,7 +399,8 @@ document.addEventListener('click',event=>{
 });
 function todayPage() {
   const ts=data.tasks, done=ts.filter(t=>t.state==='done').length;
-  const finished=ts.filter(t=>t.state==='done'&&!replyDrafts.has(t.id)), listed=ts.filter(t=>!finished.includes(t));
+  const finished=ts.filter(t=>t.state==='done'&&!replyDrafts.has(t.id)&&(closed()||!heldDone.has(t.id)));
+  const listed=ts.filter(t=>!finished.includes(t)).sort(byHeldRow);
   const onRows=new Set(ts.filter(isOpen).flatMap(t=>(data.blockers[t.id]||[]).map(link=>link.id)));
   const waits=active().filter(c=>!onRows.has(c.id));
   const cap=data.capacity, tight=!!(cap.shortage_min||cap.overflow.length||cap.booking_alerts.length||cap.uncertain.length||cap.invalid_events);
@@ -367,6 +408,8 @@ function todayPage() {
   const lateWaits=waits.filter(isDue).length;
   const calendarCount=data.events.length+data.calendar.busy.length;
   const first=!closed()&&!ts.length&&!data.brief.decision&&!data.submission_checks.length&&data.capacity.calendar_status!=='off';
+  const lead=closed()&&data.submission_checks.length?'':first?todayEntry(true):leadingDecision();
+  const current=data.next_task, clockAbove=current?.state==='in_progress'&&lead.includes(clockButton(current))?current.id:null;
   const checks=due().length+updates().length;
   const eventTime=stamp=>{
     const d=new Date(stamp);
@@ -383,7 +426,7 @@ function todayPage() {
     ${closed()&&data.submission_checks.length?submissionPanel(data.submission_checks,true):''}
     ${registrationPanel()}
     ${latestReply?replyPanel():''}
-    ${closed()&&data.submission_checks.length?'':first?todayEntry(true):leadingDecision()}
+    ${lead}
     ${latestReply?'':replyPanel()}
     ${showChecks?submissionPanel(data.submission_checks):''}
     ${resumePanel()}
@@ -393,7 +436,7 @@ function todayPage() {
     <section><div class="spread"><h2>今日のタスク　${ts.length}</h2>
       <div class="row">${closed()?'':btn('preview-day','仮計画を見る','','plain')}${planButton}</div></div>
       ${first?'':todayEntry(false)}
-      ${listed.map(taskItem).join('')||empty(ts.length?'残っている仕事はありません。':'まだタスクがありません。')}
+      ${listed.map(t=>taskItem(t,t.id===clockAbove)).join('')||empty(ts.length?'残っている仕事はありません。':'まだタスクがありません。')}
       ${doneTasks(finished)}
       <footer>${btn('page','未計画を見る','inbox','plain')}${closed()&&!checks?'':btn('closure','終業前の確認',data.date)}</footer>
     </section>${deliveryPanel()}</div>
@@ -820,7 +863,7 @@ async function closure(date) {
 
 const undoFinish = id => btn('reopen','元に戻す',id);
 let timer;
-async function act(action,id) {
+async function act(action,id,row) {
   if(action.startsWith('reply-')) return replyAction(action,id);
   if(action.startsWith('forecast-')) return forecastAction(action,id);
   if(action.startsWith('report-')) return reportAction(action,id);
@@ -852,9 +895,11 @@ async function act(action,id) {
           } finally { if($('submit').textContent==='取込中…') $('submit').textContent='取り込む'; }
         });
     }
-    case 'refresh': await refresh(); notify('更新しました'); return;
+    case 'refresh': releaseRows(); await refresh(); notify('更新しました'); return;
     case 'new': return newTask();
     case 'preview-entry': return previewEntry();
+    case 'register-line': return registerLine();
+    case 'undo-entry': return undoEntry(id);
     case 'compare': return compareEntry();
     case 'resume-entry': return restoreEntry(heldEntries.get(id));
     case 'discard-entry': return discardEntry(id);
@@ -907,7 +952,7 @@ async function act(action,id) {
     case 'plan-registered':
       return change('schedule_task',{id,date:data.date},'今日の予定に入れました',t=>{registration={task:t};});
     case 'more-entry': return newTask();
-    case 'done': return change('finish_task',{id},`「${t.title}」を完了しました`,null,undoFinish(id));
+    case 'done': holdRows(id); return change('finish_task',{id},`「${t.title}」を完了しました`,null,row?'':undoFinish(id));
     case 'reopen': return change('reopen_task',{id},`「${t?.title??'仕事'}」を完了前に戻しました`);
     case 'plan': return showPlan(id);
     case 'preview-day': await refresh(); return dayPreview();
@@ -950,6 +995,7 @@ async function act(action,id) {
 }
 let lastShift={at:-Infinity};
 const followUp={done:'reopen',reopen:'done',start:'edit-task'};
+const shifts=[...Object.keys(followUp),'register-line','undo-entry'];
 document.addEventListener('keydown',event=>{
   if(event.repeat&&event.key==='Enter'&&event.target.closest('#body :is(button,summary)')) event.preventDefault();
 });
@@ -963,16 +1009,24 @@ document.addEventListener('click',event=>{
   const {timeStamp:at,clientX:x,clientY:y}=event;
   if(event.detail&&at-lastShift.at<lastShift.hold&&Math.hypot(x-lastShift.x,y-lastShift.y)<12) return;
   // Finishing a task moves the next one's circle here, so that wait is longer.
-  if(followUp[action]) lastShift={at,x,y,hold:action==='done'?1500:600};
+  if(shifts.includes(action)) lastShift={at,x,y,hold:action==='done'?1500:600};
   const openRows=()=>[...document.querySelectorAll('.item.task [data-do=edit-task]')];
   const order=openRows().map(x=>x.dataset.id), place=order.indexOf(id);
-  exclusive(()=>act(action,id)).then(()=>{
+  const rowTop=()=>[...document.querySelectorAll('[data-task]')].find(r=>r.dataset.task===id)?.getBoundingClientRect().top;
+  const top=b.closest('[data-task]')&&rowTop();
+  exclusive(()=>act(action,id,b.closest('[data-task]'))).then(()=>{
+    if(top!=null&&followUp[action]&&rowTop()!=null) {
+      // The guidance card above can change its height. Keep the rows under the pointer.
+      window.scrollBy({top:rowTop()-top,behavior:'instant'});
+      if(action==='done'&&Math.abs(rowTop()-top)<3) lastShift.hold=0;
+    }
     if(event.detail||!followUp[action]||b.isConnected||$('editor').open) return;
     if(action==='done') {
       // Not the next circle: a second Enter would finish that task too.
       const near=[...order.slice(place+1),...order.slice(0,Math.max(place,0)).reverse()];
       const rows=openRows(), following=near.map(x=>rows.find(r=>r.dataset.id===x)).find(Boolean);
-      return (following||$('done-tasks')?.querySelector('summary'))?.focus();
+      const undo=document.querySelector(`.item.task [data-do=reopen][data-id="${CSS.escape(id)}"]`);
+      return (following||undo?.closest('details:not([open])')?.querySelector('summary')||undo)?.focus();
     }
     const next=[...document.querySelectorAll('.item.task button')].filter(x=>x.dataset.id===id);
     (next.find(x=>x.dataset.do===followUp[action])||next[0])?.focus();
