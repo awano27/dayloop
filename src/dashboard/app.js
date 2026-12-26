@@ -2,7 +2,6 @@
 const $ = id => document.getElementById(id);
 const key = location.hash.slice(1) || sessionStorage.getItem('session');
 if (key) sessionStorage.setItem('session', key);
-history.replaceState(null, '', '/');
 const escapeHTML = x => String(x ?? '').replace(/[&<>"']/g, c =>
   ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const e = escapeHTML;
@@ -18,6 +17,7 @@ const paths = {
   retro: 'M4 20h16M6 16v-5m6 5V4m6 12V8',
   settings: 'M3 7h5m4 0h9M3 17h9m4 0h5M8 4h4v6H8zM12 14h4v6h-4z',
   refresh: 'M20 10A8 8 0 1 0 19 16M20 4v6h-6',
+  check: 'M6 12.5l4 4 8-9',
 };
 const icon = name => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${paths[name]}"/></svg>`;
 const btn = (action, text, id='', kind='') => `<button type="button" data-do="${e(action)}" data-id="${e(id)}" class="${kind}">${e(text)}</button>`;
@@ -28,13 +28,50 @@ const states = {done:'完了',not_done:'未完了',waiting:'相手待ち継続',
 const isOpen = t => ['planned','in_progress'].includes(t.state);
 const isActive = c => ['waiting','replied'].includes(c.status);
 const fmt = iso => new Date(iso).toLocaleString('ja-JP',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
+const dayGap = date => Math.round((new Date(date+'T12:00:00')-new Date(data.date+'T12:00:00'))/86400000);
+function dueText(date) {
+  const gap=dayGap(date);
+  if(gap<0) return `期限超過 ${shortDay(date)}`;
+  return gap===0?'本日期限':gap===1?'明日期限':`期限 ${shortDay(date)}`;
+}
 const dateLabel = date => new Date(date+'T12:00:00').toLocaleDateString('ja-JP',{year:'numeric',month:'long',day:'numeric',weekday:'short'});
 const localInput = date => new Date(date.getTime()-date.getTimezoneOffset()*60000).toISOString().slice(0,16);
 const newId = () => crypto.randomUUID();
-let data, page='today', busy=false, refreshing=false, toastTimer, submitDialog, reviewDate;
+const isPage = id => Object.hasOwn(pages,id);
+let data, page=isPage(history.state?.page)?history.state.page:'today', busy=false, refreshing=false, toastTimer, submitDialog, reviewDate;
 let opener, dialogBack, afterCloseFocus;
+history.replaceState({page},'','/');
+function goTo(id) {
+  if(id!==page) history.pushState({page:id},'','/');
+  page=id;
+}
+window.addEventListener('popstate',event=>{
+  const id=isPage(event.state?.page)?event.state.page:'today';
+  if($('editor').open) {
+    history.pushState({page},'','/');
+    return cancelDialog();
+  }
+  page=id;
+  showPage(id).catch(issue);
+});
+async function showPage(id) {
+  registration=null; latestReply=null;
+  goTo(id);
+  await refresh();
+  window.scrollTo(0,0);
+}
+// Text the user typed into this dialog. Entry forms keep their own drafts.
+let typedFields=new Set(), discardWarned=false;
+const unsavedText = () => [...typedFields].some(f=>f.isConnected&&f.value.trim());
 function cancelDialog() {
   if(busy) return;
+  const kept=entryFrame||dialogBack?.keepsInput;
+  if(!kept&&unsavedText()&&!discardWarned) {
+    discardWarned=true;
+    $('warning').textContent='入力した内容はまだ保存されていません。破棄する場合は、もう一度閉じてください。';
+    $('warning').scrollIntoView({block:'nearest'});
+    return;
+  }
   if(dialogBack) return exclusive(dialogBack);
   $('editor').close();
 }
@@ -71,13 +108,23 @@ async function api(action,args={}) {
   if(!res.ok || obj.error) throw Error(errorText(obj.error || '処理に失敗しました'));
   return obj;
 }
-function notify(text,error=false) {
+function notify(text,error=false,undo='') {
+  $('status').innerHTML=`<span>${e(text)}</span>${undo}`; $('status').className=error?'error':'';
+  $('status').hidden=false;
+  toastTime=error||undo?9000:3600;
+  hideToastLater();
+}
+let toastTime;
+function hideToastLater() {
   clearTimeout(toastTimer);
-  $('status').textContent=text; $('status').className=error?'error':'';
-  $('status').hidden=false; toastTimer=setTimeout(()=>$('status').hidden=true,error?9000:3600);
+  toastTimer=setTimeout(()=>{
+    if($('status').matches(':hover,:focus-within')) return hideToastLater();
+    $('status').hidden=true;
+  },toastTime);
 }
 function dialog(title,fields,accept,callback,back=null) {
   entryFrame=null;
+  typedFields=new Set(); discardWarned=false;
   dialogBack=back;
   $('dialog-title').textContent=title;
   $('fields').innerHTML=fields; $('warning').textContent='';
@@ -114,7 +161,11 @@ async function exclusive(fn) {
     if($('submit')) $('submit').disabled=$('submit').dataset.disabled==='true';
   }
 }
-$('form').addEventListener('input',()=>{ $('warning').textContent=''; });
+$('form').addEventListener('input',event=>{
+  $('warning').textContent='';
+  discardWarned=false;
+  if(event.target.matches('textarea:not([data-kept]),input:not([type]),input[type=text]')) typedFields.add(event.target);
+});
 let composingField=null;
 $('form').addEventListener('compositionstart',event=>{composingField=event.target;});
 $('form').addEventListener('compositionend',()=>{composingField=null;});
@@ -127,7 +178,7 @@ $('form').addEventListener('submit',event=>{
   event.preventDefault();
   if(submitDialog) exclusive(()=>submitDialog(Object.fromEntries(new FormData($('form')))));
 });
-async function change(action,args,message,onSaved) {
+async function change(action,args,message,onSaved,undo='') {
   let result;
   try { result=await api(action,args); }
   catch(err) {
@@ -150,7 +201,7 @@ async function change(action,args,message,onSaved) {
   }
   if(latestReply) afterCloseFocus=$('reply-result');
   $('editor').close();
-  notify(result.journal_warning || message, !!result.journal_warning);
+  notify(result.journal_warning || message, !!result.journal_warning, undo);
   return result;
 }
 let serial=0;
@@ -191,7 +242,7 @@ async function refresh(auto=false) {
 }
 const updates = () => data.questions.filter(q=>q.kind==='commitment_update');
 const taskMeta = t => [t.estimate_min?`${t.estimate_min}分`:'見積なし',
-  t.due ? (t.due===data.date?'本日期限':`期限 ${t.due}`):'',
+  t.due?dueText(t.due):'',
   data.portfolio.requested_at[t.id]?'回答希望 '+fmt(data.portfolio.requested_at[t.id]):'',
   t.carried_count?`持ち越し ${t.carried_count}回`:'', t.state_reason].filter(Boolean).join('　');
 function taskItem(t) {
@@ -199,12 +250,19 @@ function taskItem(t) {
   const job=data.brief.jobs[t.id];
   const paused=data.resumes.items.some(r=>r.id===t.id);
   const dependent=data.capacity.dependency_notes[t.id];
-  return `<div class="item ${t.state==='done'?'done':''}">
+  const ready=open&&!waiting&&!dependent&&!job;
+  const startable=ready&&!paused&&t.state==='planned'&&data.capacity.calendar_status!=='off';
+  const answered=data.brief.checks[t.id]?.answered;
+  return `<div class="item task ${t.state==='done'?'done':''}">
+    ${ready?`<button type="button" class="check" data-do="done" data-id="${e(t.id)}" aria-label="「${e(t.title)}」を完了にする" title="完了にする">${icon('check')}</button>`:
+      `<span class="check" aria-hidden="true">${t.state==='done'?icon('check'):''}</span>`}
     <div class="title"><strong>${e(t.title)}</strong><small class="${open && t.due && t.due<data.date?'danger':''}">${e(taskMeta(t))}</small></div>
-    ${job?btn('jobs-open','AI依頼 ・ '+jobStates[job.state],job.id,'plain'):badge(waiting?'相手待ち':dependent?'先行作業あり':paused?'中断中':data.brief.checks[t.id]?.answered?'日中確認済み':states[t.state],waiting||!!dependent)}
+    ${job?btn('jobs-open','AI依頼 ・ '+jobStates[job.state],job.id,'plain'):startable&&!answered?'':badge(waiting?'相手待ち':dependent?'先行作業あり':paused?'中断中':answered?'日中確認済み':states[t.state],waiting||!!dependent)}
+    ${startable?btn('start','開始',t.id):''}
     ${open&&t.state==='in_progress'&&!waiting&&!dependent?clockButton(t):''}
     ${open?btn('edit-task','操作',t.id):
-      replyDrafts.has(t.id)?btn('reply-open','返信案を開く',t.id):''}</div>`;
+      (replyDrafts.has(t.id)?btn('reply-open','返信案を開く',t.id):'')+
+      (t.state==='done'&&!closed()?btn('reopen','元に戻す',t.id,'plain'):'')}</div>`;
 }
 function focus(t) {
   if(t&&t.id===registration?.task?.id&&t.state==='planned') return '';
@@ -291,10 +349,10 @@ function todayPage() {
     ${resumePanel()}
     ${impactEntry()}
     ${previousList()}
-    ${first?'':todayEntry(false)}
     ${checks?`<div class="alert spread">確認する依頼 ${due().length}件・変更提案 ${updates().length}件${btn('page','内容を見る','wait','plain')}</div>`:''}
     <section><div class="spread"><h2>今日のタスク　${ts.length}</h2>
       <div class="row">${closed()?'':btn('preview-day','仮計画を見る','','plain')}${planButton}</div></div>
+      ${first?'':todayEntry(false)}
       ${ts.map(taskItem).join('')||empty('まだタスクがありません。')}
       <footer>${btn('page','未計画を見る','inbox','plain')}${closed()&&!checks?'':btn('closure','終業前の確認',data.date)}</footer>
     </section>${deadlinePanel()}${deliveryPanel()}</div>
@@ -676,7 +734,7 @@ function taskDialog(t,links,closeDate) {
       if(f.action==='continue_waiting') Object.assign(args,{expected_links:links,confirmed:true});
       if(f.reason) args.reason=f.reason;
       if(f.titles) args.titles=f.titles.split('\n').map(v=>v.trim()).filter(Boolean);
-      await change(f.action,args,'仕事の状態を更新しました');
+      await change(f.action,args,'仕事の状態を更新しました',null,f.action==='finish_task'&&!closeDate?undoFinish(t.id):'');
       if(closeDate) await closure(closeDate);
     });
   $('task-action').reopen=()=>taskDialog(t,links,closeDate);
@@ -716,6 +774,7 @@ async function closure(date) {
   if(panel) panel.checks=view.submission_checks;
 }
 
+const undoFinish = id => btn('reopen','元に戻す',id);
 let timer;
 async function act(action,id) {
   if(action.startsWith('reply-')) return replyAction(action,id);
@@ -727,8 +786,8 @@ async function act(action,id) {
   if(action.startsWith('timing-')) return timingAction(action,id);
   const t=task(id);
   switch(action) {
-    case 'onboard': $('editor').close(); page='settings'; return refresh();
-    case 'page': registration=null; latestReply=null; page=id; await refresh(); window.scrollTo(0,0); return;
+    case 'onboard': $('editor').close(); goTo('settings'); return refresh();
+    case 'page': return showPage(id);
     case 'sync': {
       const p=data.privacy;
       const live=p.sources.filter(k=>!k.startsWith('web-')).map(k=>sources[k]);
@@ -804,7 +863,8 @@ async function act(action,id) {
     case 'plan-registered':
       return change('schedule_task',{id,date:data.date},'今日の予定に入れました',t=>{registration={task:t};});
     case 'more-entry': return newTask();
-    case 'done': return ask('仕事を完了しますか',t.title,'完了する',()=>change('finish_task',{id},'完了しました'));
+    case 'done': return change('finish_task',{id},`「${t.title}」を完了しました`,null,undoFinish(id));
+    case 'reopen': return change('reopen_task',{id},`「${t?.title??'仕事'}」を完了前に戻しました`);
     case 'plan': return showPlan(id);
     case 'preview-day': await refresh(); return dayPreview();
     case 'resume': return resumeTask(id);
@@ -844,12 +904,26 @@ async function act(action,id) {
       });
   }
 }
+let lastShift={at:-Infinity};
+const followUp={done:'reopen',reopen:'done',start:'edit-task'};
+document.addEventListener('keydown',event=>{
+  if(event.repeat&&event.key==='Enter'&&event.target.closest('#body button')) event.preventDefault();
+});
 document.addEventListener('click',event=>{
   const b=event.target.closest('button[data-do]');
   if(!b) return;
   if(b.dataset.do==='cancel') { cancelDialog(); return; }
   if(!data && b.dataset.do!=='refresh') return;
-  exclusive(()=>act(b.dataset.do,b.dataset.id||''));
+  const {do:action,id=''}=b.dataset;
+  // These actions put another button under the pointer. A double click must not press it.
+  const {timeStamp:at,clientX:x,clientY:y}=event;
+  if(event.detail&&at-lastShift.at<600&&Math.hypot(x-lastShift.x,y-lastShift.y)<12) return;
+  if(followUp[action]) lastShift={at,x,y};
+  exclusive(()=>act(action,id)).then(()=>{
+    if(event.detail||!followUp[action]||b.isConnected||$('editor').open) return;
+    const next=[...document.querySelectorAll('.item.task button')].filter(x=>x.dataset.id===id);
+    (next.find(x=>x.dataset.do===followUp[action])||next[0])?.focus();
+  });
 });
 document.addEventListener('change',event=>{
   if(event.target.id==='ai') {

@@ -510,6 +510,8 @@ def resume(ledger, browser, shots):
         pause_on_accept()
         fits(tab, "05-pause-mobile", shots)
         tab.keyboard.press("Escape")
+        expect(tab.locator("#warning")).to_contain_text("保存されていません")
+        tab.keyboard.press("Escape")
         expect(tab.locator("#editor")).not_to_be_visible()
         assert tasks() == before
         assert ledger.work("resumes")["items"] == []

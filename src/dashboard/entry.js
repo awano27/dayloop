@@ -3,18 +3,18 @@
 // Draft text is intentionally scoped to this tab and this page load.
 let todayLine='';
 function todayEntry(first) {
-  return `<section class="today-entry${first?' first-entry':''}">
-    <div class="spread"><h2>${first?'最初の仕事を登録しましょう':closed()?'未計画に追加':'一文で仕事を追加'}</h2>
-      ${btn('new','項目別に登録','','plain')}</div>
-    <label for="today-line">仕事の名前と、分かれば期限・見積を入力</label>
+  const tag=first?'section':'div';
+  return `<${tag} class="today-entry${first?' first-entry':''}">
+    ${first?`<div class="spread"><h2>最初の仕事を登録しましょう</h2>${btn('new','項目別に登録','','plain')}</div>`:''}
+    <label for="today-line" class="${first?'':'sr-only'}">仕事の名前と、分かれば期限・見積を入力</label>
     <div class="entry-line">
       <input id="today-line" autocomplete="off" maxlength="1000" value="${e(todayLine)}"
-        placeholder="明日までに見積書を確認する 20分" aria-describedby="line-message">
+        placeholder="${first?'':'仕事を一文で追加　例　'}明日までに見積書を確認する 20分" aria-describedby="line-message">
       <button type="button" data-do="preview-entry" class="primary" ${todayLine.trim()?'':'disabled'}>下書きを確認</button>
     </div>
     <small id="line-message" role="status">${closed()?'日誌は確定済みです。未計画に登録できます。':'内容を確認してから登録します。自動では開始しません。'}</small>
     <div id="held-entries"></div>
-  </section>`;
+  </${tag}>`;
 }
 
 function bindTodayEntry() {

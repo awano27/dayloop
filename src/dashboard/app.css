@@ -58,7 +58,7 @@ button.danger,#warning,.danger { color:var(--red) }
 .layout { display:grid; grid-template-columns:minmax(0,1.85fr) minmax(280px,1fr); align-items:start; gap:22px }
 section,.panel { background:white; border:1px solid var(--line); border-radius:17px; padding:21px 24px; min-width:0; box-shadow:0 2px 3px #19352b03 }
 section>.spread:first-child { margin-bottom:6px }
-.focus { background:#123f35; color:#fff; position:relative; overflow:hidden; padding:26px 28px; border:0; min-height:225px; display:flex; flex-direction:column; align-items:flex-start; justify-content:center; gap:10px }
+.focus { background:#123f35; color:#fff; position:relative; overflow:hidden; padding:22px 26px; border:0; display:flex; flex-direction:column; align-items:flex-start; justify-content:center; gap:8px }
 .focus h2 { font-size:clamp(22px,2.1vw,30px); line-height:1.45; letter-spacing:.01em; max-width:87% }
 .focus p { color:#d2e6d9; font-size:14px; margin:0 0 9px }
 .focus:before,.focus:after { content:""; pointer-events:none; position:absolute; width:205px; height:205px; border-radius:50%; border:1px solid #b9edca3b; top:-100px; right:-68px }
@@ -78,6 +78,15 @@ progress { display:block; border:0; background:#ebefe9; border-radius:6px; heigh
 progress::-webkit-progress-bar { background:#ebefe9 }
 progress::-webkit-progress-value { background:#278161; border-radius:6px }
 .item { display:flex; gap:12px; align-items:center; padding:15px 0; border-bottom:1px solid #e8ede8; flex-wrap:wrap }
+.item.task { padding:11px 0; gap:10px }
+.item.task.done { padding-block:7px }
+.check { flex:none; width:24px; height:24px; border-radius:50%; display:inline-flex; align-items:center; justify-content:center }
+.check svg { width:16px; height:16px; stroke-width:2.5 }
+.item button.check { padding:0; border:1.5px solid #8ba598; color:transparent; position:relative }
+.item button.check:after { content:""; position:absolute; inset:-9px }
+.item button.check:is(:hover,:focus-visible) { color:var(--green); border-color:var(--green) }
+.item.done .check { background:var(--green); color:white }
+.sr-only { position:absolute; width:1px; height:1px; margin:-1px!important; overflow:hidden; clip-path:inset(50%); white-space:nowrap }
 .item:last-child { border:0; padding-bottom:4px }
 .item .title { flex:1 1 148px; min-width:0 }
 .item strong,.item .title span { display:block }
@@ -113,6 +122,7 @@ progress::-webkit-progress-value { background:#278161; border-radius:6px }
 .today-entry label { margin:8px 0 5px; font-weight:500; font-size:13px }
 .entry-line { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:9px }
 .entry-line #today-line { margin:0; min-width:0; color:var(--ink); background:white }
+div.today-entry { padding-bottom:10px; border-bottom:1px solid #e8ede8; position:relative }
 .today-entry small { display:block; margin-top:7px }
 .first-entry { background:#123f35; color:white; border-color:#123f35 }
 .first-entry h2 { font-size:22px }
@@ -157,7 +167,9 @@ fieldset label { margin:7px 0 }
 .cols { display:grid; gap:14px; grid-template-columns:repeat(2,minmax(0,1fr)) }
 .cols label { margin:6px 0 }
 footer { justify-content:flex-end; margin-top:22px }
-#status { position:fixed; z-index:10; bottom:28px; left:50%; transform:translateX(-50%); padding:12px 22px; background:#102f28; color:#fff; border-radius:12px; box-shadow:0 4px 18px #071a1633; max-width:90%; overflow-wrap:anywhere }
+#status { position:fixed; z-index:10; bottom:28px; left:50%; transform:translateX(-50%); padding:12px 22px; background:#102f28; color:#fff; border-radius:12px; box-shadow:0 4px 18px #071a1633; width:max-content; max-width:min(90vw,640px); overflow-wrap:anywhere }
+#status:has(button) { display:flex; align-items:center; gap:16px; padding-block:8px }
+#status button { background:none; border-color:#ffffff66; color:#fff; padding:6px 12px; flex:none }
 #status.error { background:#912c22 }
 [hidden] { display:none!important }
 @media(max-width:1120px) {
@@ -174,7 +186,10 @@ footer { justify-content:flex-end; margin-top:22px }
   nav { display:flex; gap:4px; flex:1 }
   nav button { white-space:nowrap; width:auto; padding:9px; font-size:14px }
   .wordmark { margin:0; font-size:23px }
-  .dock,nav b { display:none }
+  .dock { display:none }
+  nav button { position:relative }
+  nav b { position:absolute; top:2px; right:4px; margin:0; min-width:17px; padding:0 4px; font-size:11px; line-height:17px; border-radius:9px; background:var(--orange); color:white }
+  nav [aria-current] b { background:white; color:var(--green) }
 }
 @media(max-width:730px) {
   .layout { grid-template-columns:minmax(0,1fr) }
@@ -187,7 +202,7 @@ footer { justify-content:flex-end; margin-top:22px }
   h1 { font-size:24px }
   #date { font-size:12px }
   #create { padding-inline:11px }
-  .focus { min-height:195px; padding:21px }
+  .focus { padding:19px }
   .focus h2 { max-width:100% }
   .focus button { font-size:13px; padding:8px 12px }
   #body,.column { gap:14px }
@@ -243,6 +258,12 @@ dialog:has(#impact) { width:min(1030px,96vw) }
 #jump-reply { display:none }
 .impact-card:focus-within { outline:3px solid #bb6100; outline-offset:2px }
 .consult { border-left:4px solid var(--green) }
+@media(min-width:731px) {
+  .consult { display:grid; grid-template-columns:minmax(0,1fr) auto; column-gap:20px; align-items:center; padding-block:16px }
+  .consult :not(button) { grid-column:1 }
+  .consult button { grid-column:2; grid-row:1/4 }
+  .consult p { margin:2px 0 0 }
+}
 .consult .eyebrow { color:var(--green) }
 .prior { padding-block:15px }
 .prior details { margin-top:0 }

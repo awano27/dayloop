@@ -181,7 +181,6 @@ def main():
                     shot(name + "-mobile", 360)
                 click("nav [data-id=today]")
                 click("[data-do=done]")
-                submit()
                 expect(tab.locator(".progress")).to_contain_text("1 / 4")
                 tab.reload(wait_until="networkidle")
                 expect(tab.locator(".progress")).to_contain_text("1 / 4")

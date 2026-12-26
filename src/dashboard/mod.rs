@@ -112,6 +112,7 @@ fn handle(store: &Store, action: &str, args: &Value) -> Result<Value> {
         | "schedule_task"
         | "start_task"
         | "finish_task"
+        | "reopen_task"
         | "set_not_done"
         | "carry_over"
         | "continue_waiting"

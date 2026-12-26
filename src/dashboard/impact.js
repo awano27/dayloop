@@ -183,7 +183,7 @@ async function impactDialog(candidateId,entry={},saved=null) {
     return {values:values(),overrides,provisional,edited,op_id,
       paused:$('pause-enabled')?.checked,task:$('pause-task')?.value};
   }
-  if(entry.frame) dialogBack=()=>returnFromImpact(entry,snapshot(),false);
+  if(entry.frame) dialogBack=Object.assign(()=>returnFromImpact(entry,snapshot(),false),{keepsInput:true});
   const active=()=>root.isConnected&&$('editor').open;
   const draftKey=o=>JSON.stringify([request.delivery_id,o.choice,o.draft]);
   function valid() {
