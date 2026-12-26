@@ -9,7 +9,9 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # The Windows test binaries crashed with 0xc0000005 on Rust 1.101.0.
+      # Keep the verified MSVC toolchain here and track stable on Linux.
+      - uses: dtolnay/rust-toolchain@1.93.0
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2

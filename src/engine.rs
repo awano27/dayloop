@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use crate::model::{Candidate, State, Task};
 use crate::store::{Store, CANDIDATE_STALE_DAYS, MAX_CARRY};
-use crate::util::{days_since, short, week_range};
+use crate::util::{days_since, short};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Choice {
@@ -41,6 +41,53 @@ fn id_args(id: &str) -> Value {
 }
 
 impl Question {
+    pub(crate) fn job_pending(t: &Task) -> Self {
+        let limited = t.carried_count >= MAX_CARRY;
+        let carry = if limited {
+            choice("期限を変えて依頼ごと持ち越す", Some("carry_over"), id_args(&t.id), &["reason", "reschedule_due"])
+        } else {
+            choice("AI依頼ごと持ち越す", Some("carry_over"), id_args(&t.id), &["reason"])
+        };
+        Self {
+            kind:"ai_job".into(),target_id:t.id.clone(),title:t.title.clone(),
+            question:format!("{} のAI依頼が残っています。完了・取消は本人が「AI依頼」で確認してください",t.title),
+            default:0,
+            options:vec![choice("本人がAI依頼を確認してから決める",None,json!({}),&[]),carry],
+        }
+    }
+
+    pub fn close_or_wait(t: &Task, links: Option<&Vec<Value>>) -> Self {
+        let Some(links) = links else {
+            return Self::close_task(t);
+        };
+        Self {
+            kind: "waiting_task".into(),
+            target_id: t.id.clone(),
+            title: t.title.clone(),
+            question: format!(
+                "{} は相手待ちです。{}。待ちを継続しますか",
+                t.title,
+                crate::commitment::wait_summary(links)
+            ),
+            default: 0,
+            options: vec![
+                choice(
+                    "相手待ちを継続（未計画に戻す）",
+                    Some("continue_waiting"),
+                    json!({"id":t.id, "expected_links":links}),
+                    &["confirmed"],
+                ),
+                choice("約束を確認してから決める", None, json!({}), &[]),
+                choice(
+                    "この仕事だけ取り下げる",
+                    Some("drop_task"),
+                    id_args(&t.id),
+                    &["reason"],
+                ),
+            ],
+        }
+    }
+
     pub fn close_task(t: &Task) -> Self {
         let id = id_args(&t.id);
         Self {
@@ -134,7 +181,7 @@ impl Question {
         }
     }
 
-    pub fn confirm_plan(date: &str, n: usize) -> Self {
+    pub fn confirm_plan(date: &str, n: usize, plan_revision: &str) -> Self {
         Self {
             kind: "confirm_plan".into(),
             target_id: date.to_string(),
@@ -142,13 +189,18 @@ impl Question {
             question: format!("{date} の予定 {n} 件をこの内容で確定しますか"),
             default: 0,
             options: vec![
-                choice("確定する", Some("confirm_plan"), json!({ "date": date }), &[]),
+                choice(
+                    "確定する",
+                    Some("confirm_plan"),
+                    json!({ "date": date, "plan_revision": plan_revision }),
+                    &[],
+                ),
                 choice("まだ", None, json!({}), &[]),
             ],
         }
     }
 
-    pub fn check_task(t: &Task) -> Self {
+    pub fn check_task(t: &Task, revision:&Value) -> Self {
         let id = id_args(&t.id);
         Self {
             kind: "check_task".into(),
@@ -157,7 +209,8 @@ impl Question {
             question: format!("未着手  {}  {}", short(&t.id), t.title),
             default: 0,
             options: vec![
-                choice("今日中にやる", None, json!({}), &[]),
+                choice("今日中にやる",Some("work_check"),json!({"date":t.plan_date,"task_id":t.id,
+                    "revision":revision,"op_id":ulid::Ulid::new().to_string()}), &["confirmed"]),
                 choice("今から着手", Some("start_task"), id.clone(), &[]),
                 choice("持ち越す", Some("carry_over"), id.clone(), &["reason"]),
                 choice("取り下げる", Some("drop_task"), id.clone(), &["reason"]),
@@ -176,6 +229,7 @@ pub fn candidate_json(c: &Candidate) -> Value {
         "created_at": c.created_at,
         "status": c.status,
         "age_days": age,
+        "entry":crate::work::entry::parsed_candidate(c),
         "stale": age >= CANDIDATE_STALE_DAYS,
     })
 }
@@ -208,21 +262,45 @@ pub fn today_view(store: &Store, date: &str) -> Result<Value> {
     let cands = store.open_candidates()?;
     let unclosed = store.unclosed_days_before(date)?;
     let events = store.events_for_day(date)?;
-    Ok(json!({
-        "date": date,
-        "day": day,
-        "tasks": tasks,
-        "events": events,
-        "open_candidate_count": cands.len(),
-        "unclosed_days": unclosed,
-    }))
+    let blocked = crate::commitment::blocked_task_ids(store)?;
+    let capacity = crate::capacity::plan(store, date)?;
+    let next = capacity.first(&tasks, &blocked);
+    let waiting = tasks
+        .iter()
+        .filter(|t| t.state.is_open() && blocked.contains(&t.id))
+        .count();
+    let mut view=with_commitments(
+        store,
+        date,
+        json!({
+            "date": date,
+            "day": day,
+            "tasks": tasks,
+            "next_task": next,
+            "capacity": capacity,
+            "waiting_count": waiting,
+            "events": events,
+            "open_candidate_count": cands.len(),
+            "submission_checks": crate::work::submission_checks(store,date)?,
+            "unclosed_days": unclosed,
+        }),
+    )?;
+    view["resumes"]=crate::work::resume::list(store)?;
+    view["brief"]=crate::work::brief::overview(store,date,&view,&capacity,&tasks,next)?;
+    Ok(view)
 }
 
 pub fn plan_view(store: &Store, date: &str) -> Result<Value> {
+    store.read_snapshot(|| plan_view_in_snapshot(store, date))
+}
+
+fn plan_view_in_snapshot(store: &Store, date: &str) -> Result<Value> {
     let unclosed = store.unclosed_days_before(date)?;
     let mut unclosed_out = Vec::new();
     let mut questions = Vec::new();
     let mut earlier_open = false;
+    let links = crate::commitment::blockers(store)?;
+    let jobs = crate::work::jobs::active(store)?;
     for d in &unclosed {
         let open = open_in_order(store, d)?;
         if !open.is_empty() {
@@ -230,7 +308,8 @@ pub fn plan_view(store: &Store, date: &str) -> Result<Value> {
         }
         unclosed_out.push(json!({ "date": d, "open": open }));
         for t in &open {
-            questions.push(Question::close_task(t));
+            questions.push(if jobs.contains_key(&t.id) { Question::job_pending(t) }
+                else { Question::close_or_wait(t, links.get(&t.id)) });
         }
     }
 
@@ -241,121 +320,140 @@ pub fn plan_view(store: &Store, date: &str) -> Result<Value> {
     }
 
     let backlog = store.backlog()?;
+    let blocked = crate::commitment::blocked_task_ids(store)?;
     for t in &backlog {
+        if blocked.contains(&t.id) {
+            continue;
+        }
         questions.push(Question::backlog(t, date));
     }
 
     let planned = crate::order::day_tasks(store, date)?;
     let n_open = store.open_tasks_for_day(date)?.len();
-    if !earlier_open {
-        questions.push(Question::confirm_plan(date, n_open));
-    }
-
     let events = store.events_for_day(date)?;
-    Ok(json!({
-        "date": date,
-        "unclosed_days": unclosed_out,
-        "candidates": cands.iter().map(candidate_json).collect::<Vec<_>>(),
-        "backlog": backlog,
-        "planned": planned,
-        "events": events,
-        "questions": questions,
-        "order_tie": order_tie_json(store, date)?,
-    }))
+    let mut view = with_commitments(
+        store,
+        date,
+        json!({
+            "date": date,
+            "unclosed_days": unclosed_out,
+            "candidates": cands.iter().map(candidate_json).collect::<Vec<_>>(),
+            "backlog": backlog,
+            "planned": planned,
+            "capacity": crate::capacity::plan(store,date)?,
+            "events": events,
+            "questions": questions,
+            "order_tie": order_tie_json(store, date)?,
+        }),
+    )?;
+    let revision = store.plan_revision(date)?;
+    view["plan_revision"] = json!(revision);
+    if !earlier_open {
+        view["questions"]
+            .as_array_mut()
+            .expect("questions array")
+            .push(serde_json::to_value(Question::confirm_plan(
+                date, n_open, &revision,
+            ))?);
+    }
+    Ok(view)
 }
 
 pub fn check_view(store: &Store, date: &str) -> Result<Value> {
     let open = open_in_order(store, date)?;
-    let doing: Vec<&Task> = open.iter().filter(|t| t.state == State::InProgress).collect();
+    let doing: Vec<&Task> = open
+        .iter()
+        .filter(|t| t.state == State::InProgress)
+        .collect();
     let untouched: Vec<&Task> = open.iter().filter(|t| t.state == State::Planned).collect();
-    let questions: Vec<Question> = untouched.iter().map(|t| Question::check_task(t)).collect();
-    Ok(json!({
-        "date": date,
-        "in_progress": doing,
-        "untouched": untouched,
-        "questions": questions,
-        "order_tie": order_tie_json(store, date)?,
-    }))
+    let checks=crate::work::brief::checks(store,date)?;
+    let questions: Vec<Question> = untouched
+        .iter()
+        .filter(|task| checks[&task.id]["answered"]==false)
+        .map(|t| Question::check_task(t,&checks[&t.id]["revision"]))
+        .collect();
+    with_commitments(
+        store,
+        date,
+        json!({
+            "date": date,
+            "in_progress": doing,
+            "capacity": crate::capacity::plan(store,date)?,
+            "untouched": untouched,
+            "questions": questions,
+            "order_tie": order_tie_json(store, date)?,
+        }),
+    )
 }
 
 pub fn close_view(store: &Store, date: &str) -> Result<Value> {
-    let open = open_in_order(store, date)?;
-    let questions: Vec<Question> = open.iter().map(Question::close_task).collect();
-    Ok(json!({
-        "closed": false,
-        "open": open,
-        "questions": questions,
-        "order_tie": order_tie_json(store, date)?,
-    }))
+    let status = store.day_close_status(date)?;
+    close_status_view(store, date, &status)
+}
+
+pub fn close_status_view(
+    store: &Store,
+    date: &str,
+    status: &crate::store::DayCloseStatus,
+) -> Result<Value> {
+    let links = crate::commitment::blockers(store)?;
+    let jobs = crate::work::jobs::active(store)?;
+    let mut questions = status
+        .open
+        .iter()
+        .map(|task| serde_json::to_value(if jobs.contains_key(&task.id) { Question::job_pending(task) }
+            else { Question::close_or_wait(task, links.get(&task.id)) }))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    questions.extend(status.commitment_questions.clone());
+    commitment_metadata(
+        store,
+        &status.evaluated_at,
+        json!({
+            "date": date,
+            "closed": status.closed,
+            "already_closed": status.already_closed,
+            "submission_checks": crate::work::submission_checks(store,date)?,
+            "closed_at": status.closed_at,
+            "pending_count": status.pending_count(),
+            "evaluated_at": status.evaluated_at,
+            "open": status.open,
+            "questions": questions,
+            "order_tie": order_tie_json(store, date)?,
+        }),
+    )
+}
+
+/// Promise questions use live revisions, never learned title-based graph decisions.
+fn with_commitments(store: &Store, date: &str, mut view: Value) -> Result<Value> {
+    let at = crate::commitment::day_cutoff(date)?;
+    let pending = crate::commitment::due_questions(store, &at)?;
+    if view.get("questions").is_none() {
+        view["questions"] = json!([]);
+    }
+    view["questions"]
+        .as_array_mut()
+        .expect("questions array")
+        .extend(pending);
+    commitment_metadata(store, &at, view)
+}
+
+fn commitment_metadata(store: &Store, at: &str, mut view: Value) -> Result<Value> {
+    let ledger = crate::commitment::dispatch(store, "commitment_list", &json!({"at":at}))?;
+    view["commitments"] = ledger["commitments"].clone();
+    view["source_sync"] = ledger["sync"].clone();
+    view["blocked_task_ids"] = json!(crate::commitment::blocked_task_ids(store)?);
+    Ok(view)
 }
 
 pub fn retro_view(store: &Store, date: &str) -> Result<Value> {
-    let (from, to) = week_range(date)?;
-    let tasks = store.tasks_in_range(&from, &to)?;
-    let count = |s: State| tasks.iter().filter(|t| t.state == s).count();
-    let done = count(State::Done);
-    let not_done = count(State::NotDone);
-    let carried = count(State::Carried);
-    let dropped = count(State::Dropped);
-    let open = tasks.iter().filter(|t| t.state.is_open()).count();
-    let decided = done + not_done + carried + dropped;
-    let done_rate_pct = if decided > 0 { Some(done * 100 / decided) } else { None };
-
-    let mut by_day = Vec::new();
-    let mut d = crate::util::parse_date(&from)?;
-    let end = crate::util::parse_date(&to)?;
-    while d <= end {
-        let ds = d.format("%Y-%m-%d").to_string();
-        let day: Vec<&Task> = tasks.iter().filter(|t| t.plan_date.as_deref() == Some(&ds)).collect();
-        if !day.is_empty() {
-            let c = |s: State| day.iter().filter(|t| t.state == s).count();
-            by_day.push(json!({
-                "date": ds,
-                "count": day.len(),
-                "done": c(State::Done),
-                "not_done": c(State::NotDone),
-                "carried": c(State::Carried),
-                "dropped": c(State::Dropped),
-            }));
-        }
-        d += chrono::Duration::days(1);
-    }
-
-    let mut repeat: Vec<&Task> = tasks.iter().filter(|t| t.carried_count >= 2).collect();
-    repeat.sort_by_key(|t| std::cmp::Reverse(t.carried_count));
-    repeat.dedup_by(|a, b| a.title == b.title);
-    let repeat_offenders: Vec<Value> = repeat
-        .iter()
-        .take(5)
-        .map(|t| {
-            json!({
-                "title": t.title,
-                "carried_count": t.carried_count,
-                "state": t.state,
-                "id": t.id,
-            })
-        })
-        .collect();
-
+    let mut report = crate::weekly::report(store, date)?;
     let blocked = store.blocked_carry_tasks()?;
-    let questions: Vec<Question> = blocked.iter().map(Question::carry_blocked).collect();
-
-    Ok(json!({
-        "from": from,
-        "to": to,
-        "totals": {
-            "planned": tasks.len(),
-            "done": done,
-            "not_done": not_done,
-            "carried": carried,
-            "dropped": dropped,
-            "open": open,
-            "done_rate_pct": done_rate_pct,
-        },
-        "by_day": by_day,
-        "repeat_offenders": repeat_offenders,
-        "blocked": blocked,
-        "questions": questions,
-        "carry_limit": MAX_CARRY,
-    }))
+    let jobs = crate::work::jobs::active(store)?;
+    let questions: Vec<_> = blocked.iter().map(|t| if jobs.contains_key(&t.id) {
+        Question::job_pending(t)
+    } else { Question::carry_blocked(t) }).collect();
+    report["blocked"] = json!(blocked);
+    report["questions"] = json!(questions);
+    report["carry_limit"] = json!(MAX_CARRY);
+    Ok(report)
 }

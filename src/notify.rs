@@ -7,6 +7,7 @@ pub enum Sent {
     ToastOk,
     ToastFailedFile { err: String },
     FileOk,
+    Failed,
     None,
 }
 
@@ -19,6 +20,7 @@ impl Sent {
                 format!("notify toast failed: {err} -> file")
             }
             Sent::FileOk => "notify file ok".into(),
+            Sent::Failed => "notify delivery failed".into(),
             Sent::None => "notify none".into(),
         }
     }
@@ -30,8 +32,11 @@ pub fn send(method: &str, message: &str) -> Sent {
     match method {
         "none" => Sent::None,
         "file" => {
-            write_file(message);
-            Sent::FileOk
+            if write_file(message).is_ok() {
+                Sent::FileOk
+            } else {
+                Sent::Failed
+            }
         }
         _ => {
             #[cfg(windows)]
@@ -39,14 +44,19 @@ pub fn send(method: &str, message: &str) -> Sent {
                 match toast(message) {
                     Ok(()) => Sent::ToastOk,
                     Err(e) => {
-                        write_file(message);
-                        Sent::ToastFailedFile { err: e }
+                        if write_file(message).is_ok() {
+                            Sent::ToastFailedFile { err: e }
+                        } else {
+                            Sent::Failed
+                        }
                     }
                 }
             }
             #[cfg(not(windows))]
             {
-                write_file(message);
+                if write_file(message).is_err() {
+                    return Sent::Failed;
+                }
                 Sent::ToastFailedFile {
                     err: "unsupported platform".into(),
                 }
@@ -55,16 +65,19 @@ pub fn send(method: &str, message: &str) -> Sent {
     }
 }
 
-fn write_file(message: &str) {
+fn write_file(message: &str) -> std::io::Result<()> {
     let p = paths::notify_file_path();
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     let line = format!("{} {}\n", util::now(), message);
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
-        let _ = f.write_all(line.as_bytes());
-    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&p)?
+        .write_all(line.as_bytes())?;
     eprintln!("{message}");
+    Ok(())
 }
 
 #[cfg(windows)]

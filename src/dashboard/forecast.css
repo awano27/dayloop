@@ -1,0 +1,31 @@
+/* Calendar summaries stay visible alongside the one action for each day. */
+.forecast-weeks { display:grid; gap:16px; grid-template-columns:repeat(2,minmax(0,1fr)); align-items:start }
+.forecast-day { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:start; column-gap:10px; border-top:1px solid var(--line); padding:11px 0 }
+.forecast-day:last-child { padding-bottom:0 }
+.forecast-day details, #forecast-dependencies { min-width:0; margin:0 }
+.forecast-day summary { line-height:1.5; padding:7px 0 }
+.forecast-day summary time { font-size:14px; color:var(--ink); font-weight:650 }
+.forecast-day summary span { display:inline-block; margin-left:5px; font-size:13px }
+.forecast-detail { margin:4px 0 6px; padding:0 12px; border-left:2px solid var(--line); font-size:14px }
+.forecast-detail p { margin:5px 0 }
+.forecast-slot { display:flex; flex-wrap:wrap; align-items:baseline; gap:2px 8px; margin:6px 0 }
+.forecast-slot span { overflow-wrap:anywhere; min-width:0 }
+.forecast-slot time { font-weight:600; color:var(--green) }
+.forecast-proposal .title span { margin-top:2px; font-weight:600; color:var(--green) }
+.forecast-proposal details { margin-top:4px; font-size:13px }
+#forecast-prerequisites { max-height:40dvh; overflow-y:auto; overscroll-behavior:contain }
+#forecast-prerequisites label { margin:6px 0; padding:3px 0 }
+#forecast-prerequisites label:has(:checked) { color:var(--green) }
+#forecast-selected { display:block }
+@media(max-width:1080px) {
+  .forecast-weeks { grid-template-columns:minmax(0,1fr) }
+}
+@media(max-width:520px) {
+  .forecast-weeks { gap:14px }
+  .forecast-day { column-gap:6px }
+  .forecast-day summary { padding:4px 0 }
+  .forecast-day summary span { display:block; width:fit-content; margin:3px 0 0 18px }
+  .forecast-day button { margin-top:5px; padding:8px 10px }
+  .forecast-detail { padding-inline:8px 0 }
+  #forecast-suggestions .item .title,#forecast-risks .item .title { flex-basis:100% }
+}

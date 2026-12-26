@@ -1,10 +1,8 @@
 //! Environment diagnosis for a locked-down corporate Windows PC (no admin rights).
 //! Everything here is read-only.
 
-use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
 
 use crate::paths;
 use crate::screen;
@@ -51,7 +49,7 @@ pub fn run() {
 
     // Data directory
     let dir = paths::data_dir();
-    let probe = dir.join(".probe");
+    let probe = dir.join(format!(".probe-{}", ulid::Ulid::new()));
     let writable = std::fs::create_dir_all(&dir)
         .and_then(|_| std::fs::write(&probe, b"ok"))
         .is_ok();
@@ -85,7 +83,8 @@ pub fn run() {
     {
         let local = env_path("LOCALAPPDATA").unwrap_or_default();
         let pf = env_path("ProgramFiles").unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
-        let pf86 = env_path("ProgramFiles(x86)").unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)"));
+        let pf86 = env_path("ProgramFiles(x86)")
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)"));
 
         // AppLocker / WDAC policy presence (informational: we are running, so this exe is allowed now)
         let applocker = reg_exists(r"HKLM\SOFTWARE\Policies\Microsoft\Windows\SrpV2");
@@ -106,16 +105,23 @@ pub fn run() {
 
         // Outlook desktop COM: actually create Outlook.Application and read Version.
         let new_outlook = local.join(r"Microsoft\WindowsApps\olk.exe").exists();
-        match crate::intake::outlook_com::probe_version() {
-            Ok(ver) => ok("Outlook COM", &format!("バージョン {ver}")),
-            Err(e) => ng(
-                "Outlook COM",
-                &e.to_string(),
-                "メール・予定は段階4の Edge 経由になります",
-            ),
+        if crate::privacy::allows("outlook") {
+            match crate::intake::outlook_com::probe_version() {
+                Ok(ver) => ok("Outlook COM", &format!("バージョン {ver}")),
+                Err(_) => ng(
+                    "Outlook COM",
+                    "起動できません",
+                    "クラシック Outlook の設定を確認してください",
+                ),
+            }
+        } else {
+            info("Outlook COM", "未許可のため起動しません");
         }
         if new_outlook {
-            info("新しい Outlook", "検出。COM が使えない場合は Edge 経由に切り替えます");
+            info(
+                "新しい Outlook",
+                "検出。COM が使えない場合は Edge 経由に切り替えます",
+            );
         }
         if crate::config::load().intake.read_body {
             info(
@@ -131,7 +137,11 @@ pub fn run() {
         ]);
         match edge {
             Some(p) => ok("Microsoft Edge", &p.display().to_string()),
-            None => ng("Microsoft Edge", "見つかりません", "勤怠・Teams のブラウザ経由取得には Edge が必要です"),
+            None => ng(
+                "Microsoft Edge",
+                "見つかりません",
+                "勤怠・Teams のブラウザ経由取得には Edge が必要です",
+            ),
         }
 
         // Task Scheduler as the current user
@@ -149,7 +159,11 @@ pub fn run() {
         if reg_exists(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run") {
             ok("HKCU Run キー", "ログオン時常駐に使えます");
         } else {
-            ng("HKCU Run キー", "読めません", "スタートアップフォルダのショートカットを使います");
+            ng(
+                "HKCU Run キー",
+                "読めません",
+                "スタートアップフォルダのショートカットを使います",
+            );
         }
         let startup = env_path("APPDATA")
             .unwrap_or_default()
@@ -166,7 +180,10 @@ pub fn run() {
         match code {
             Some(p) => ok("VS Code", &p.display().to_string()),
             None => {
-                info("VS Code", "見つかりません（exe 禁止 PC では VS Code 拡張版が必要）");
+                info(
+                    "VS Code",
+                    "見つかりません（exe 禁止 PC では VS Code 拡張版が必要）",
+                );
                 if prefer_vscode {
                     println!("     !! exe 制御ポリシーがあり VS Code も無いため、この PC は対象外の可能性があります");
                 }
@@ -186,7 +203,7 @@ pub fn run() {
 
         // Proxy
         match std::env::var("HTTPS_PROXY").or_else(|_| std::env::var("HTTP_PROXY")) {
-            Ok(p) => info("プロキシ", &p),
+            Ok(_) => info("プロキシ", "設定あり"),
             Err(_) => info("プロキシ", "環境変数なし（OS 設定を継承します）"),
         }
     }
@@ -196,40 +213,15 @@ pub fn run() {
         info("Windows 固有チェック", "この OS では省略");
     }
 
-    // LLM endpoint reachability
-    match std::env::var("DAYLOOP_LLM_ENDPOINT") {
-        Ok(ep) => {
-            let hostport = ep
-                .trim_start_matches("http://")
-                .trim_start_matches("https://")
-                .split('/')
-                .next()
-                .unwrap_or("")
-                .to_string();
-            let hostport = if hostport.contains(':') {
-                hostport
-            } else if ep.starts_with("https") {
-                format!("{hostport}:443")
-            } else {
-                format!("{hostport}:80")
-            };
-            let reachable = hostport
-                .to_socket_addrs()
-                .ok()
-                .and_then(|mut a| a.next())
-                .map(|a| TcpStream::connect_timeout(&a, Duration::from_secs(2)).is_ok())
-                .unwrap_or(false);
-            if reachable {
-                ok("LLM エンドポイント", &ep);
-            } else {
-                ng("LLM エンドポイント", &ep, "接続できません。テンプレート出力で動作します");
-            }
-        }
-        Err(_) => info("LLM エンドポイント", "未設定（テンプレート出力で動作します）"),
-    }
-
-    if !crate::jev::api_key().is_empty() {
-        ok("Jev", "Codex と同じ TypeSafe のキーを使います");
+    let permissions = crate::privacy::current();
+    info("外部連携", &permissions.summary());
+    if permissions.ai_endpoint.is_none() {
+        info(
+            "Jev",
+            "送信は無効です。dayloop privacy で送信先を確認できます",
+        );
+    } else if !crate::jev::api_key().is_empty() {
+        ok("Jev", "キー設定あり（接続は未検査）");
     } else {
         info("Jev", "API キー未設定（未知の節は質問のまま）");
     }

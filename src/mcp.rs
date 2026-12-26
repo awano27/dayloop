@@ -10,7 +10,17 @@ use crate::store::Store;
 use crate::tools;
 
 pub fn run() -> Result<()> {
+    run_with_role(false)
+}
+
+pub fn run_with_role(worker: bool) -> Result<()> {
     let store = Store::open()?;
+    // This choice is made at process launch, never by an incoming tool call.
+    let allowed = if worker {
+        crate::work::worker::specs()
+    } else {
+        tools::list()
+    };
     let stdin = io::stdin();
     let mut reader = stdin.lock();
     let mut stdout = io::stdout();
@@ -23,7 +33,7 @@ pub fn run() -> Result<()> {
                 break;
             }
         };
-        if let Some(resp) = handle(&store, &msg) {
+        if let Some(resp) = handle(&store, &msg, worker, &allowed) {
             if let Err(e) = write_msg(&mut stdout, &resp) {
                 eprintln!("mcp write: {e}");
                 break;
@@ -33,11 +43,14 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
-fn handle(store: &Store, msg: &Value) -> Option<Value> {
+fn handle(store: &Store, msg: &Value, worker: bool, allowed: &[Value]) -> Option<Value> {
     let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
     let id = msg.get("id").cloned();
     let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
     let is_notification = id.is_none() || method.starts_with("notifications/");
+    if is_notification {
+        return None;
+    }
 
     match method {
         "initialize" => {
@@ -56,7 +69,7 @@ fn handle(store: &Store, msg: &Value) -> Option<Value> {
                     "protocolVersion": version,
                     "capabilities": { "tools": { "listChanged": false } },
                     "serverInfo": {
-                        "name": "dayloop",
+                        "name": if worker { "dayloop-worker" } else { "dayloop" },
                         "version": env!("CARGO_PKG_VERSION"),
                     },
                 }),
@@ -64,11 +77,20 @@ fn handle(store: &Store, msg: &Value) -> Option<Value> {
         }
         "notifications/initialized" | "initialized" => None,
         "ping" => Some(ok(id, json!({}))),
-        "tools/list" => Some(ok(id, json!({ "tools": tools::list() }))),
+        "tools/list" => Some(ok(id, json!({ "tools": allowed }))),
         "tools/call" => {
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            let result = tools::dispatch(store, name, &args);
+            let result = if !allowed.iter().any(|tool| tool["name"] == name) {
+                json!({"error":"この接続では利用できない操作です"})
+            } else if worker {
+                crate::work::worker::dispatch(store, name, &args).unwrap_or_else(|_| {
+                    // Do not expose paths, database messages or unrelated job details.
+                    json!({"error":"番号・依頼状態・操作IDと入力内容を確認してください"})
+                })
+            } else {
+                tools::dispatch(store, name, &args)
+            };
             let is_error = match result.get("error") {
                 Some(Value::String(s)) if s == "carry_blocked" => false,
                 Some(_) => true,
@@ -82,7 +104,6 @@ fn handle(store: &Store, msg: &Value) -> Option<Value> {
                 }),
             ))
         }
-        _ if is_notification => None,
         _ => Some(err(id, -32601, &format!("Method not found: {method}"))),
     }
 }
