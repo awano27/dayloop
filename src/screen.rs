@@ -617,6 +617,8 @@ fn text_hash(text: &str) -> String {
     format!("{hash:016x}")
 }
 
+// Capture times have second precision. Break ties with insertion order in
+// these append-only tables, never with the random part of a ULID.
 fn previous_sent_eval(store: &Store, body: &str) -> Result<Option<EvalRow>> {
     let row = store.connection().query_row(
         "SELECT e.kind, e.relation, e.priority, e.link, e.next_action, e.confidence, e.reason_codes, e.quote, e.model_id
@@ -624,7 +626,7 @@ fn previous_sent_eval(store: &Store, body: &str) -> Result<Option<EvalRow>> {
          JOIN screen_captures c ON c.id = e.capture_id
          WHERE c.body = ?1 AND e.sent = 1
            AND instr(',' || COALESCE(e.reason_codes, '') || ',', ',jev_unavailable,') = 0
-         ORDER BY e.evaluated_at DESC LIMIT 1",
+         ORDER BY e.evaluated_at DESC, e.rowid DESC LIMIT 1",
         params![body],
         |r| {
             Ok(EvalRow {
@@ -871,7 +873,7 @@ fn current_title(store: &Store, saved: &Saved) -> Result<String> {
     let revised: Option<String> = store
         .connection()
         .query_row(
-            "SELECT after_title FROM screen_decisions WHERE capture_id=?1 AND action='revise' AND after_title IS NOT NULL ORDER BY decided_at DESC LIMIT 1",
+            "SELECT after_title FROM screen_decisions WHERE capture_id=?1 AND action='revise' AND after_title IS NOT NULL ORDER BY decided_at DESC, rowid DESC LIMIT 1",
             params![saved.id],
             |r| r.get(0),
         )
@@ -949,7 +951,7 @@ pub fn hold(store: &Store, idish: &str) -> Result<String> {
 
 pub fn list(store: &Store) -> Result<String> {
     let mut st = store.connection().prepare(
-        "SELECT id,status,app,window_title,failure FROM screen_captures ORDER BY captured_at DESC LIMIT 20",
+        "SELECT id,status,app,window_title,failure FROM screen_captures ORDER BY captured_at DESC, rowid DESC LIMIT 20",
     )?;
     let rows: Vec<(String, String, String, String, Option<String>)> = st
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
@@ -1576,7 +1578,7 @@ mod tests {
         let n: i64 = store.connection().query_row("SELECT COUNT(*) FROM screen_decisions", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 3);
         let first: String = store.connection().query_row(
-            "SELECT action FROM screen_decisions ORDER BY decided_at ASC LIMIT 1",
+            "SELECT action FROM screen_decisions ORDER BY decided_at ASC, rowid ASC LIMIT 1",
             [],
             |r| r.get(0),
         ).unwrap();
@@ -1589,6 +1591,39 @@ mod tests {
         assert!(refer.starts_with("screen:"));
         assert!(!refer.contains("element"));
         drop(g);
+    }
+
+    #[test]
+    fn tied_capture_times_keep_the_latest_saved_title_and_assessment() {
+        let (_guard, store) = temp_store();
+        // Two writes in one clock tick. The newer row has the smaller random ID.
+        let db = store.connection();
+        db.execute_batch(
+            "INSERT INTO screen_captures
+                (id,app,window_title,captured_at,body,method,status)
+             VALUES
+                ('ZZZZZZZZ','teams','最初の相談','2026-12-01T15:00:00+09:00','原文','fixture','ok'),
+                ('AAAAAAAA','teams','次の相談','2026-12-01T15:00:00+09:00','原文','fixture','ok');
+             INSERT INTO screen_evals
+                (id,capture_id,question_version,model_id,evaluated_at,sent,kind,reason_codes)
+             VALUES
+                ('Z','ZZZZZZZZ','1','test','2026-12-01T15:00:00+09:00',1,'unknown',''),
+                ('A','AAAAAAAA','1','test','2026-12-01T15:00:00+09:00',1,'request',''),
+                ('B','AAAAAAAA','1','local','2026-12-01T15:00:00+09:00',0,'unknown','not_sent'),
+                ('C','AAAAAAAA','1','test','2026-12-01T15:00:00+09:00',1,'unknown','jev_unavailable'),
+                ('D','AAAAAAAA','1','test','2026-12-01T14:59:59+09:00',1,'unknown','');
+             INSERT INTO screen_decisions (id,capture_id,decided_at,action,after_title)
+             VALUES
+                ('Z','AAAAAAAA','2026-12-01T15:00:00+09:00','revise','旧案'),
+                ('A','AAAAAAAA','2026-12-01T15:00:00+09:00','revise','最終案'),
+                ('B','AAAAAAAA','2026-12-01T14:59:59+09:00','revise','過去の案');",
+        ).unwrap();
+
+        accept(&store, "AAAAAAAA").unwrap();
+        let title: String = db.query_row("SELECT title FROM candidates", [], |r| r.get(0)).unwrap();
+        assert_eq!(title, "最終案");
+        assert_eq!(previous_sent_eval(&store, "原文").unwrap().unwrap().kind.as_deref(), Some("request"));
+        assert!(list(&store).unwrap().lines().next().unwrap().contains("次の相談"));
     }
 
     #[test]
@@ -1615,7 +1650,7 @@ mod tests {
         assert!(text.contains("本文は送っていません"));
         assert!(!text.contains("同じ文章なので再判断しません"));
         let sent_values: Vec<i64> = store.connection().prepare(
-            "SELECT sent FROM screen_evals ORDER BY evaluated_at, id",
+            "SELECT sent FROM screen_evals ORDER BY evaluated_at, rowid",
         ).unwrap().query_map([], |r| r.get(0)).unwrap().collect::<std::result::Result<_, _>>().unwrap();
         assert_eq!(sent_values, vec![1, 0]);
         drop(g);
