@@ -246,9 +246,10 @@ const taskMeta = t => [t.estimate_min?`${t.estimate_min}分`:'見積なし',
   t.due?dueText(t.due):'',
   data.portfolio.requested_at[t.id]?'回答希望 '+fmt(data.portfolio.requested_at[t.id]):'',
   t.carried_count?`持ち越し ${t.carried_count}回`:'', t.state_reason].filter(Boolean).join('　');
+// The promise opens from here because the 相手待ち panel leaves out what a row already shows.
 function waitLine(link) {
   const missing=link.missing_items?.length?`（未回答 ${link.missing_items.join('、')}）`:'';
-  return `<small class="wait-line">相手待ち　${e(link.counterparty)} / ${e(link.request)}${e(missing)}${link.next_check?` ・ 確認 ${e(fmt(link.next_check))}`:''}</small>`;
+  return `<button type="button" class="wait-line" data-do="promise" data-id="${e(link.id)}">相手待ち　${e(link.counterparty)} / ${e(link.request)}${e(missing)}${link.next_check?` ・ ${isDue(link)?'確認時刻を過ぎています':'確認'} ${e(fmt(link.next_check))}`:''}&nbsp;›</button>`;
 }
 function taskItem(t) {
   const open=isOpen(t), waiting=open && isBlocked(t);
@@ -332,8 +333,39 @@ function replanDialog() {
     ${list(p.overflow,'要調整 ・ 持ち越しや分割を検討') + list(p.unestimated,'見積がありません')}
     <small>選んで記録するまで予定は変わりません。</small>`,'',null);
 }
+const opened=new Map();
+function doneTasks(ts) {
+  if(!ts.length) return '';
+  return `<details id="done-tasks" ${opened.get('done-tasks')?'open':''}><summary>完了　${ts.length}件</summary>${ts.map(taskItem).join('')}</details>`;
+}
+// Narrow windows fold these panels, so the brief must say whatever needs attention.
+function foldPanel(id,title,brief,action,body,attention=false) {
+  const kept=opened.get(id);
+  // A panel folded while all was well opens again once something needs attention.
+  const open=kept&&(kept.attention||!attention)?kept.open:attention;
+  return `<section id="${id}" class="fold ${open?'open':''}" ${attention?'data-attention':''}><div class="spread"><h2>${title}</h2>
+    <button type="button" class="fold-toggle" aria-expanded="${open}" aria-controls="${id}-body"><span class="sr-only">${title}　</span>${e(brief)}</button>${action}</div>
+    <div id="${id}-body" class="fold-body">${body}</div></section>`;
+}
+document.addEventListener('toggle',event=>{
+  if(event.target.id==='done-tasks') opened.set('done-tasks',event.target.open);
+},true);
+document.addEventListener('click',event=>{
+  const button=event.target.closest('.fold-toggle');
+  if(!button) return;
+  const panel=button.closest('.fold'), open=panel.classList.toggle('open');
+  button.setAttribute('aria-expanded',open);
+  opened.set(panel.id,{open,attention:panel.hasAttribute('data-attention')});
+});
 function todayPage() {
   const ts=data.tasks, done=ts.filter(t=>t.state==='done').length;
+  const finished=ts.filter(t=>t.state==='done'&&!replyDrafts.has(t.id)), listed=ts.filter(t=>!finished.includes(t));
+  const onRows=new Set(ts.filter(isOpen).flatMap(t=>(data.blockers[t.id]||[]).map(link=>link.id)));
+  const waits=active().filter(c=>!onRows.has(c.id));
+  const cap=data.capacity, tight=!!(cap.shortage_min||cap.overflow.length||cap.booking_alerts.length||cap.uncertain.length||cap.invalid_events);
+  const syncTrouble=recent().some(s=>s.status!=='success');
+  const lateWaits=waits.filter(isDue).length;
+  const calendarCount=data.events.length+data.calendar.busy.length;
   const first=!closed()&&!ts.length&&!data.brief.decision&&!data.submission_checks.length&&data.capacity.calendar_status!=='off';
   const checks=due().length+updates().length;
   const eventTime=stamp=>{
@@ -361,20 +393,24 @@ function todayPage() {
     <section><div class="spread"><h2>今日のタスク　${ts.length}</h2>
       <div class="row">${closed()?'':btn('preview-day','仮計画を見る','','plain')}${planButton}</div></div>
       ${first?'':todayEntry(false)}
-      ${ts.map(taskItem).join('')||empty('まだタスクがありません。')}
+      ${listed.map(taskItem).join('')||empty(ts.length?'残っている仕事はありません。':'まだタスクがありません。')}
+      ${doneTasks(finished)}
       <footer>${btn('page','未計画を見る','inbox','plain')}${closed()&&!checks?'':btn('closure','終業前の確認',data.date)}</footer>
     </section>${deliveryPanel()}</div>
     <div class="column">
     ${data.demo?'<div class="alert">デモモード　15時の計画で試せます。サンプル専用の一時フォルダを使い、外部連携は無効です。</div>':!data.initialized?`<div class="alert spread">外部連携はオフです。このまま手入力で使えます。${btn('page','利用方法を選ぶ','settings','plain')}</div>`:''}
-    <section><div class="spread"><h2>今日の進捗</h2><small>完了</small></div>
-    <div class="progress"><strong>${done} / ${ts.length}</strong><small>返答待ちで止まっている作業 ${data.waiting_count}件</small></div>
+    ${foldPanel('progress-panel','今日の進捗',`完了 ${done} / ${ts.length}${tight?' ・ 要調整':''}`,'',`
+    <div class="progress"><strong>${done} / ${ts.length}</strong><small>完了 ・ 返答待ちで止まっている作業 ${data.waiting_count}件</small></div>
     <progress aria-label="完了したタスク" max="${ts.length||1}" value="${done}"></progress>
-    ${capacityPanel(data.capacity)}</section>
-    <section><div class="spread"><h2>相手待ち</h2>${btn('page','一覧','wait','plain')}</div>
-      ${active().slice(0,3).map(promiseItem).join('')||empty('次に確認する約束はありません。')}
-      ${btn('new-wait','＋ 約束を追加','','plain')}</section>
-    <section><h2>カレンダー</h2>${calendarPanel(data.calendar,events)}</section>
-    <section><div class="spread"><h2>受信箱</h2>${btn('page','開く','inbox','plain')}</div><p>新しい候補 ${data.candidates.length}件</p>${syncStatus()}</section>
+    ${capacityPanel(cap)}`,tight)}
+    ${foldPanel('wait-panel','相手待ち',(onRows.size?waits.length?`ほか ${waits.length}件`:'ほかになし':`${waits.length}件`)+(lateWaits?` ・ 確認時刻 ${lateWaits}件`:''),btn('page','一覧','wait','plain'),`
+      ${onRows.size?`<small>${onRows.size}件は「今日のタスク」の行に表示しています。</small>`:''}
+      ${waits.slice(0,3).map(promiseItem).join('')||(onRows.size?'':empty('次に確認する約束はありません。'))}
+      <p>${btn('new-wait','＋ 約束を追加','','plain')}</p>`,lateWaits>0)}
+    ${foldPanel('calendar-panel','カレンダー',data.calendar.off?'休業日':knownCalendar(data.calendar.status)?`予定 ${calendarCount}件`:calendarLabels[data.calendar.status],'',
+      calendarPanel(data.calendar,events),['failed','partial'].includes(data.calendar.status))}
+    ${foldPanel('inbox-panel','受信箱',`候補 ${data.candidates.length}件${syncTrouble?' ・ 取込を確認':''}`,btn('page','開く','inbox','plain'),
+      `<p>新しい候補 ${data.candidates.length}件</p>${syncStatus()}`,syncTrouble)}
     </div></div>`;
 }
 function syncStatus() {
@@ -915,7 +951,7 @@ async function act(action,id) {
 let lastShift={at:-Infinity};
 const followUp={done:'reopen',reopen:'done',start:'edit-task'};
 document.addEventListener('keydown',event=>{
-  if(event.repeat&&event.key==='Enter'&&event.target.closest('#body button')) event.preventDefault();
+  if(event.repeat&&event.key==='Enter'&&event.target.closest('#body :is(button,summary)')) event.preventDefault();
 });
 document.addEventListener('click',event=>{
   const b=event.target.closest('button[data-do]');
@@ -925,10 +961,19 @@ document.addEventListener('click',event=>{
   const {do:action,id=''}=b.dataset;
   // These actions put another button under the pointer. A double click must not press it.
   const {timeStamp:at,clientX:x,clientY:y}=event;
-  if(event.detail&&at-lastShift.at<600&&Math.hypot(x-lastShift.x,y-lastShift.y)<12) return;
-  if(followUp[action]) lastShift={at,x,y};
+  if(event.detail&&at-lastShift.at<lastShift.hold&&Math.hypot(x-lastShift.x,y-lastShift.y)<12) return;
+  // Finishing a task moves the next one's circle here, so that wait is longer.
+  if(followUp[action]) lastShift={at,x,y,hold:action==='done'?1500:600};
+  const openRows=()=>[...document.querySelectorAll('.item.task [data-do=edit-task]')];
+  const order=openRows().map(x=>x.dataset.id), place=order.indexOf(id);
   exclusive(()=>act(action,id)).then(()=>{
     if(event.detail||!followUp[action]||b.isConnected||$('editor').open) return;
+    if(action==='done') {
+      // Not the next circle: a second Enter would finish that task too.
+      const near=[...order.slice(place+1),...order.slice(0,Math.max(place,0)).reverse()];
+      const rows=openRows(), following=near.map(x=>rows.find(r=>r.dataset.id===x)).find(Boolean);
+      return (following||$('done-tasks')?.querySelector('summary'))?.focus();
+    }
     const next=[...document.querySelectorAll('.item.task button')].filter(x=>x.dataset.id===id);
     (next.find(x=>x.dataset.do===followUp[action])||next[0])?.focus();
   });
@@ -953,12 +998,17 @@ refresh().then(()=>{
       ()=>change('permissions',{confirmed:true,settings:{sources:[],ai_endpoint:null,body:false}},'ローカルで開始しました'));
   }
 }).catch(err=>{ $('body').textContent='読み込めませんでした。Dayloop を開き直してください。';issue(err); });
+const heldFold = () => document.activeElement?.matches('.fold-toggle')?document.activeElement.closest('.fold').id:null;
 timer=setInterval(async()=>{
   if(busy||refreshing||document.hidden) return;
   if($('editor').open&&$('reminder-notice')) return updateMonitor($('reminder-notice'));
-  if($('editor').open||!['today','wait'].includes(page)||document.activeElement?.closest('#body')) return;
+  if($('editor').open||!['today','wait'].includes(page)||document.activeElement?.closest('#body')&&!heldFold()) return;
   refreshing=true;
-  try { await refresh(true); } catch { clearInterval(timer); notify('接続が終了しました。Dayloopを開き直してください。',true); }
+  const held=heldFold();
+  try {
+    await refresh(true);
+    if(held&&document.activeElement===document.body) $(held)?.querySelector('.fold-toggle').focus({preventScroll:true});
+  } catch { clearInterval(timer); notify('接続が終了しました。Dayloopを開き直してください。',true); }
   finally { refreshing=false; }
 },30000);
 
