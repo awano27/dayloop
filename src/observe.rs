@@ -56,6 +56,7 @@ pub fn apply(store: &Store, date: &str, map: &BTreeMap<String, Sight>) -> Result
             continue;
         }
         let key = t.source_ref.clone().unwrap_or_default();
+        if crate::work::source_distrusted(store, &key)? { continue; }
         let marker = format!("observe:{key}");
         store.transition_silent(&t.id, State::Done, None, Some(&marker))?;
         store.mark_observed(&t.id, &key)?;
@@ -103,7 +104,7 @@ pub fn apply_day(
         let Some(source_ref) = t.source_ref.as_deref() else {
             continue;
         };
-        if !meeting_ended(source_ref, &events, now) {
+        if !meeting_ended(source_ref, &events, now) || crate::work::source_distrusted(store, source_ref)? {
             continue;
         }
         let marker = format!("observe:{source_ref}");

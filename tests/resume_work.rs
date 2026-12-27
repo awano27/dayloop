@@ -485,3 +485,19 @@ fn a_failed_restart_does_not_consume_the_saved_note() {
     assert_eq!(s.get_task(&id).unwrap().state, State::Planned);
     assert_eq!(paused(&s, &id), ready);
 }
+
+#[test]
+fn a_reopened_interrupted_task_can_still_be_resumed() {
+    let home = Home::new();
+    let s = home.open();
+    let original = running(&s);
+    let other = task(&s, "並行した仕事", 10, DAY);
+    call(&s, "start_task", json!({"id":other}));
+    let accepted = call(&s, "work_accept", acceptance(&s, &request(&original)));
+    call(&s, "finish_task", json!({"id":original}));
+    call(&s, "reopen_task", json!({"id":original}));
+    assert_eq!(s.get_task(&original).unwrap().state, State::Planned);
+    call(&s, "finish_task", json!({"id":accepted["task"]["id"]}));
+    call(&s, "work_resume", resume_args(&paused(&s, &original)));
+    assert_eq!(s.get_task(&original).unwrap().state, State::InProgress);
+}

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light">
+  <meta name="color-scheme" content="light dark">
   <title>Dayloop — 今日の仕事</title>
   <link rel="stylesheet" href="/app.css">
   <script src="/app.js" defer></script>
@@ -17,7 +17,7 @@
   <main>
     <header>
       <div><div class="muted" id="date"></div><h1 id="heading">今日の仕事</h1></div>
-      <div class="row"><button class="icon" data-do="refresh" title="最新の状態を表示" aria-label="更新" id="refresh"></button><button class="primary" data-do="new" id="create">＋ 新規登録</button></div>
+      <div class="row"><button type="button" id="palette-open" aria-haspopup="dialog" aria-keyshortcuts="Control+K">検索・操作 <kbd>Ctrl K</kbd></button><button class="icon" data-do="refresh" title="最新の状態を表示" aria-label="更新" id="refresh"></button><button class="primary" data-do="new" id="create">＋ 新規登録</button></div>
     </header>
     <div id="body" aria-live="polite">読み込み中…</div>
   </main>
@@ -26,6 +26,12 @@
     <div id="fields"></div><div role="alert" id="warning"></div>
     <footer><button type="button" data-do="cancel">キャンセル</button><button id="submit" class="primary">保存</button></footer>
   </form></dialog>
+  <dialog id="palette" aria-label="検索・操作">
+    <input id="palette-input" type="text" role="combobox" aria-label="ページ・操作・仕事を検索" aria-expanded="true" aria-controls="palette-list" aria-autocomplete="list" autocomplete="off" spellcheck="false" placeholder="ページ・操作・仕事を検索">
+    <div id="palette-list" role="listbox" aria-label="候補" tabindex="-1"></div>
+    <div id="palette-note" role="status"></div>
+    <small class="key-guide"><span><kbd>↑</kbd> <kbd>↓</kbd> 選ぶ</span><span><kbd>Enter</kbd> 実行</span><span><kbd>Esc</kbd> 閉じる</span></small>
+  </dialog>
   <div id="status" role="status" hidden></div>
 </body>
 </html>

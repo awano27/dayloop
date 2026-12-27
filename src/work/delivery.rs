@@ -312,6 +312,18 @@ pub(crate) fn submission_checks(store: &Store, date: &str) -> Result<Vec<Value>>
     Ok(checks)
 }
 
+/// A recorded submission relied on this task being finished.
+pub(crate) fn ensure_unsubmitted(store: &Store, id: &str) -> Result<()> {
+    for d in expanded(store)?.into_iter().filter(|d| d["status"]=="submitted") {
+        ensure!(
+            !d["lineage_ids"].as_array().into_iter().flatten().any(|x| x==id),
+            "{} / {} は提出済みです。この仕事の完了は取り消せません",
+            text(&d,"recipient")?, text(&d,"artifact")?
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn follow_up(store: &Store, v: &Value) -> Result<Value> {
     let mut d = open(store, v)?;
     let at = time(text(v,"next_check")?)?;

@@ -453,6 +453,10 @@ impl Store {
         )
     }
 
+    pub fn has_tasks(&self) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM tasks)", [], |r| r.get(0))?)
+    }
+
     pub fn backlog(&self) -> Result<Vec<Task>> {
         self.query_tasks(
             &format!("SELECT {TASK_COLS} FROM tasks WHERE state='backlog' ORDER BY due IS NULL, due, created_at"),
@@ -751,6 +755,40 @@ impl Store {
                     crate::graph::record(self, &crate::graph::Situation::from_task(&t, "close"), choice, code.as_deref())?;
                 }
             }
+            self.get_task(&t.id)
+        })
+    }
+
+    /// Take back a mistaken completion while its day is still open. The learned
+    /// "done" choice stays: it is never applied automatically, and the task is
+    /// still expected to finish.
+    pub fn reopen(&self, id: &str) -> Result<Task> {
+        self.write_atomic(|| {
+            let t = self.get_task(id)?;
+            if t.state != State::Done {
+                bail!("「{}」は{}です。完了した仕事だけ元に戻せます", t.title, t.state.label_ja());
+            }
+            if let Some(date) = &t.plan_date {
+                if self.get_day(date)?.is_some_and(|d| d.closed_at.is_some()) {
+                    bail!("{date} の日誌は確定済みのため、完了を取り消せません");
+                }
+            }
+            crate::work::ensure_unsubmitted(self, &t.id)?;
+            let started = crate::work::timing::undo_finish(self, &t)?;
+            let to = match (&t.plan_date, started) {
+                (None, _) => State::Backlog,
+                (_, true) => State::InProgress,
+                (_, false) => State::Planned,
+            };
+            self.conn.execute(
+                "UPDATE tasks SET state=?2, state_reason=NULL, evidence=NULL, closed_at=NULL,
+                 decided_by=CASE WHEN decided_by LIKE 'observe:%' THEN NULL ELSE decided_by END WHERE id=?1",
+                params![t.id, to.as_str()],
+            )?;
+            if let Some(source) = t.source_ref.as_deref().filter(|s| !s.trim().is_empty()) {
+                crate::work::distrust_source(self, source)?;
+            }
+            crate::work::dependency::pause_blocked(self)?;
             self.get_task(&t.id)
         })
     }

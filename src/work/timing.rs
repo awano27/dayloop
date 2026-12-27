@@ -81,6 +81,37 @@ pub(crate) fn begin(store: &Store, t: &Task, kind: &str) -> Result<()> {
         params![t.id,start,t.estimate_min,kind])?;
     Ok(())
 }
+/// Whether the task was in progress before it was finished. The time between
+/// the completion and the undo is a pause, not work, so a clock that stopped
+/// with the completion restarts from now unless another task is being timed.
+/// Only the user's own completion is a trusted endpoint; the others keep their
+/// stop kind and stay out of the sample. An interrupted task keeps its memo.
+pub(crate) fn undo_finish(store: &Store, t: &Task) -> Result<bool> {
+    let conn = store.connection();
+    let last: Option<(i64, Option<String>)> = conn
+        .query_row(
+            "SELECT seq,stop_kind FROM work_intervals WHERE task_id=?1 ORDER BY seq DESC LIMIT 1",
+            [&t.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((seq, kind)) = last else {
+        return Ok(false);
+    };
+    if resume::paused(store, &t.id)? {
+        return Ok(false);
+    }
+    if kind.as_deref() == Some("done") {
+        conn.execute("UPDATE work_intervals SET stop_kind='pause' WHERE seq=?1", [seq])?;
+    }
+    if matches!(kind.as_deref(), Some("done" | "automatic" | "markdown"))
+        && t.plan_date.is_some()
+        && running_id(conn)?.is_none()
+    {
+        begin(store, t, "restart")?;
+    }
+    Ok(kind.as_deref() != Some("interrupt"))
+}
 fn policy(store: &Store) -> Result<Value> {
     Ok(find(store, "allowance", "personal")?.unwrap_or_else(|| {
         json!({"id":"personal","revision":0,"enabled":false,

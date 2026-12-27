@@ -41,9 +41,9 @@ def verify_launches(exe, env, shots):
                         tab.locator("nav [data-id=inbox]").click()
                         expect(tab.locator("[data-do=sync]")).to_have_count(0)
                     else:
-                        expect(tab.locator("dialog")).to_be_visible()
+                        expect(tab.locator("#editor")).to_be_visible()
                         tab.get_by_role("button", name="ローカルで始める").click()
-                        expect(tab.locator("dialog")).not_to_be_visible()
+                        expect(tab.locator("#editor")).not_to_be_visible()
                         assert Path(isolated["DAYLOOP_HOME"], "permissions.toml").exists()
                         tab.locator("[data-do=new]").first.click()
                         tab.locator("[name=title]").fill("相手待ちで終業する例")
@@ -181,7 +181,6 @@ def main():
                     shot(name + "-mobile", 360)
                 click("nav [data-id=today]")
                 click("[data-do=done]")
-                submit()
                 expect(tab.locator(".progress")).to_contain_text("1 / 4")
                 tab.reload(wait_until="networkidle")
                 expect(tab.locator(".progress")).to_contain_text("1 / 4")
@@ -221,7 +220,11 @@ def main():
                 expect(tab.locator("#body")).to_contain_text("返答あり")
                 click("nav [data-id=today]")
                 expect(tab.locator(".progress")).to_contain_text("1 / 4")
-                click("[data-do=replan]")
+                # A narrow window folds the time panel until something needs attention.
+                fold = tab.locator("#progress-panel .fold-toggle")
+                if fold.is_visible() and fold.get_attribute("aria-expanded") == "false":
+                    fold.click()
+                click("#progress-panel [data-do=replan]")
                 expect(tab.locator("#fields")).to_contain_text("空き")
                 button("見積を追加")
                 tab.locator("[name=minutes]").fill("25")

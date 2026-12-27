@@ -270,6 +270,8 @@ def closure_snapshot(ledger, browser, shots, before):
         assert sql(ledger, "SELECT revision FROM work_records WHERE kind='delivery'") == [(2,)]
         capture(tab, shots, "12-follow-up-stale")
         tab.keyboard.press("Escape")
+        expect(tab.locator("#warning")).to_contain_text("保存されていません")
+        tab.keyboard.press("Escape")
         expect(tab.locator("#fields .submission-panel")).to_contain_text("別画面で確認")
         click(tab, "#fields [data-do=delivery-check]")
         expect(tab.locator("#fields [name=action]")).to_have_value("別画面で確認")

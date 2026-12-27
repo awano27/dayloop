@@ -210,7 +210,7 @@ function jobDecision(j,action) {
 
 async function jobsAction(action,id) {
   if(['jobs-open','jobs-refresh','jobs-retry','jobs-new'].includes(action)) {
-    page='jobs';
+    goTo('jobs');
     await refresh();
     if(!jobsShown||action!=='jobs-new') {
       if($('editor').open) $('editor').close();

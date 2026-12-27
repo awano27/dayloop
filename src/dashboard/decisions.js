@@ -201,7 +201,7 @@ async function decisionsAction(action,id) {
   const direct=action==='decisions-delivery';
   if(direct) {
     decisionsFilter={kind:'delivery',id};
-    page='decisions';
+    goTo('decisions');
   } else if(action==='decisions-clear') decisionsFilter={};
   else if(action==='decisions-search'||action==='decisions-retry') decisionsFilter=decisionFilters();
   else return;

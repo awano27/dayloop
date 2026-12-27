@@ -145,7 +145,7 @@ fn parse(bytes: &[u8], session: &Session) -> Result<Option<Request>, &'static st
             "/" => Request::Asset("text/html", include_str!("index.html")),
             "/app.css" => Request::Asset("text/css", concat!(include_str!("app.css"),"\n",include_str!("forecast.css"),
                 "\n",include_str!("report.css"),"\n",include_str!("insights.css"),"\n",include_str!("decisions.css"),
-                "\n",include_str!("jobs.css"))),
+                "\n",include_str!("jobs.css"),"\n",include_str!("day.css"),"\n",include_str!("keys.css"))),
             "/app.js" => Request::Asset("text/javascript", concat!(
                 include_str!("app.js"), "\n", include_str!("entry.js"), "\n", include_str!("carry.js"), "\n",
                 include_str!("replies.js"), "\n", include_str!("deliveries.js"), "\n",
@@ -154,7 +154,7 @@ fn parse(bytes: &[u8], session: &Session) -> Result<Option<Request>, &'static st
                 include_str!("resume.js"), "\n", include_str!("forecast.js"), "\n",
                 include_str!("report_changes.js"), "\n", include_str!("report.js"),
                 "\n",include_str!("insights.js"), "\n",include_str!("timing.js"), "\n", include_str!("decisions.js"),
-                "\n", include_str!("jobs.js")
+                "\n", include_str!("jobs.js"), "\n", include_str!("day.js"), "\n", include_str!("keys.js")
             )),
             _ => return Err("404 Not Found"),
         })),

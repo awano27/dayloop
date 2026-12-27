@@ -59,20 +59,9 @@ async function calendarDialog(date,back) {
 }
 
 const deadlineLabels={verify:'提出確認',unknown:'要確認',late:'遅延の見込み',buffer:'予備時間不足',waiting:'回答待ち',on_time:'期限内の見込み'};
-function deadlinePanel() {
-  const list=data.capacity.deadlines;
-  if(!list.length) return '';
-  return `<section><h2>提出までの見通し</h2>${list.map(d=>{
-    const wait=d.commitment_ids.map(promise).filter(Boolean);
-    return `<div class="item"><div class="title"><strong>${e(d.recipient)} ・ ${e(d.artifact)}</strong>
-      <small>期限 ${e(fmt(d.deadline))} ・ 提出見込み ${e(d.finish||'未判定')}${d.latest?' ・ 最終受領 '+e(d.latest):''}</small>
-      ${d.waiting_for.length?`<p>未回答　${e(d.waiting_for.join('、'))}</p>`:''}
-      ${d.notes.length?`<p class="danger">${e(d.notes.join('。'))}</p>`:''}
-      <details><summary>受領条件と根拠</summary>
-        ${wait.map(c=>`<p>${e(c.counterparty)}　返答期限 ${c.reply_due?e(fmt(c.reply_due)):'未確認'} ・ 次回確認 ${e(fmt(c.next_check))}
-          ${btn('promise','確認する',c.id,'plain')}</p>`).join('')}
-        <small>予備 ${d.buffer_min}分。返答期限に必要な情報が届く想定です。仮確保はこの台帳内のみです。</small>
-        ${btn('replan','時間配分を見る','','plain')}</details>
-      </div>${badge(deadlineLabels[d.status],['late','unknown','buffer'].includes(d.status))}</div>`;
-  }).join('')}</section>`;
+function deadlineConditions(d) {
+  return `${d.commitment_ids.map(promise).filter(Boolean).map(c=>`<p>${e(c.counterparty)}　返答期限 ${c.reply_due?e(fmt(c.reply_due)):'未確認'} ・ 次回確認 ${e(fmt(c.next_check))}
+      ${btn('promise','確認する',c.id,'plain')}</p>`).join('')}
+    <small>予備 ${d.buffer_min}分。返答期限に必要な情報が届く想定です。仮確保はこの台帳内のみです。</small>
+    ${btn('replan','時間配分を見る','','plain')}`;
 }

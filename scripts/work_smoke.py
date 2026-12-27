@@ -169,6 +169,7 @@ def partial(ledger, browser, shots):
     for name in ["金額を比較", "提案書を作成"]:
         ledger.cli("add", name, "--estimate", "20")
     with ledger.screen(browser, width=360) as tab:
+        click(tab, "#calendar-panel .fold-toggle")
         click(tab, "[data-do=calendar]")
         click(tab, "#add-meeting")
         fill(tab, subject="社内会議", meeting_start="16:30", meeting_end="16:00")
@@ -509,6 +510,8 @@ def resume(ledger, browser, shots):
 
         pause_on_accept()
         fits(tab, "05-pause-mobile", shots)
+        tab.keyboard.press("Escape")
+        expect(tab.locator("#warning")).to_contain_text("保存されていません")
         tab.keyboard.press("Escape")
         expect(tab.locator("#editor")).not_to_be_visible()
         assert tasks() == before

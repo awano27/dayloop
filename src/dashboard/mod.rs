@@ -17,6 +17,7 @@ fn snapshot(store: &Store) -> Result<Value> {
             .map(engine::candidate_json)
             .collect::<Vec<_>>());
         view["backlog"] = json!(store.backlog()?);
+        view["has_tasks"] = json!(store.has_tasks()?);
         view["revision"] = json!(store.plan_revision(&date)?);
         view["portfolio"] = crate::work::portfolio(store)?;
         view["calendar"] = crate::work::calendar::view(store, &date)?;
@@ -80,6 +81,7 @@ fn handle(store: &Store, action: &str, args: &Value) -> Result<Value> {
             let until = reminders::snooze(store, None, minutes, chrono::Utc::now())?;
             Ok(json!({"until":until}))
         }
+        "undo_entry" => crate::work::entry::undo(store, args["op_id"].as_str().context("登録を指定してください")?),
         "closure" => engine::close_view(store, &util::resolve_date(args["date"].as_str())?),
         "close" => {
             let date = util::resolve_date(args["date"].as_str())?;
@@ -112,6 +114,7 @@ fn handle(store: &Store, action: &str, args: &Value) -> Result<Value> {
         | "schedule_task"
         | "start_task"
         | "finish_task"
+        | "reopen_task"
         | "set_not_done"
         | "carry_over"
         | "continue_waiting"

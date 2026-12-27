@@ -2,7 +2,6 @@
 const $ = id => document.getElementById(id);
 const key = location.hash.slice(1) || sessionStorage.getItem('session');
 if (key) sessionStorage.setItem('session', key);
-history.replaceState(null, '', '/');
 const escapeHTML = x => String(x ?? '').replace(/[&<>"']/g, c =>
   ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const e = escapeHTML;
@@ -18,6 +17,7 @@ const paths = {
   retro: 'M4 20h16M6 16v-5m6 5V4m6 12V8',
   settings: 'M3 7h5m4 0h9M3 17h9m4 0h5M8 4h4v6H8zM12 14h4v6h-4z',
   refresh: 'M20 10A8 8 0 1 0 19 16M20 4v6h-6',
+  check: 'M6 12.5l4 4 8-9',
 };
 const icon = name => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${paths[name]}"/></svg>`;
 const btn = (action, text, id='', kind='') => `<button type="button" data-do="${e(action)}" data-id="${e(id)}" class="${kind}">${e(text)}</button>`;
@@ -28,13 +28,52 @@ const states = {done:'完了',not_done:'未完了',waiting:'相手待ち継続',
 const isOpen = t => ['planned','in_progress'].includes(t.state);
 const isActive = c => ['waiting','replied'].includes(c.status);
 const fmt = iso => new Date(iso).toLocaleString('ja-JP',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
+const dayGap = date => Math.round((new Date(date+'T12:00:00')-new Date(data.date+'T12:00:00'))/86400000);
+function dueText(date) {
+  const gap=dayGap(date);
+  if(gap<0) return `期限超過 ${shortDay(date)}`;
+  return gap===0?'本日期限':gap===1?'明日期限':`期限 ${shortDay(date)}`;
+}
 const dateLabel = date => new Date(date+'T12:00:00').toLocaleDateString('ja-JP',{year:'numeric',month:'long',day:'numeric',weekday:'short'});
 const localInput = date => new Date(date.getTime()-date.getTimezoneOffset()*60000).toISOString().slice(0,16);
 const newId = () => crypto.randomUUID();
-let data, page='today', busy=false, refreshing=false, toastTimer, submitDialog, reviewDate;
+const navGroups = [['毎日',['today','inbox','wait','forecast']],['記録',['report','retro','decisions']],['AI・設定',['jobs','rules','settings']]];
+const isPage = id => Object.hasOwn(pages,id);
+let data, page=isPage(history.state?.page)?history.state.page:'today', busy=false, refreshing=false, toastTimer, submitDialog, reviewDate;
 let opener, dialogBack, afterCloseFocus;
+history.replaceState({page},'','/');
+function goTo(id) {
+  if(id!==page) history.pushState({page:id},'','/');
+  page=id;
+}
+window.addEventListener('popstate',event=>{
+  const id=isPage(event.state?.page)?event.state.page:'today';
+  if($('editor').open) {
+    history.pushState({page},'','/');
+    return cancelDialog();
+  }
+  page=id;
+  showPage(id).catch(issue);
+});
+async function showPage(id) {
+  registration=null; latestReply=null;
+  releaseRows();
+  goTo(id);
+  await refresh();
+  window.scrollTo(0,0);
+}
+// Text the user typed into this dialog. Entry forms keep their own drafts.
+let typedFields=new Set(), discardWarned=false;
+const unsavedText = () => [...typedFields].some(f=>f.isConnected&&f.value.trim());
 function cancelDialog() {
   if(busy) return;
+  const kept=entryFrame||dialogBack?.keepsInput;
+  if(!kept&&unsavedText()&&!discardWarned) {
+    discardWarned=true;
+    $('warning').textContent='入力した内容はまだ保存されていません。破棄する場合は、もう一度閉じてください。';
+    $('warning').scrollIntoView({block:'nearest'});
+    return;
+  }
   if(dialogBack) return exclusive(dialogBack);
   $('editor').close();
 }
@@ -71,13 +110,23 @@ async function api(action,args={}) {
   if(!res.ok || obj.error) throw Error(errorText(obj.error || '処理に失敗しました'));
   return obj;
 }
-function notify(text,error=false) {
+function notify(text,error=false,undo='') {
+  $('status').innerHTML=`<span>${e(text)}</span>${undo}`; $('status').className=error?'error':'';
+  $('status').hidden=false;
+  toastTime=error||undo?9000:3600;
+  hideToastLater();
+}
+let toastTime;
+function hideToastLater() {
   clearTimeout(toastTimer);
-  $('status').textContent=text; $('status').className=error?'error':'';
-  $('status').hidden=false; toastTimer=setTimeout(()=>$('status').hidden=true,error?9000:3600);
+  toastTimer=setTimeout(()=>{
+    if($('status').matches(':hover,:focus-within')) return hideToastLater();
+    $('status').hidden=true;
+  },toastTime);
 }
 function dialog(title,fields,accept,callback,back=null) {
   entryFrame=null;
+  typedFields=new Set(); discardWarned=false;
   dialogBack=back;
   $('dialog-title').textContent=title;
   $('fields').innerHTML=fields; $('warning').textContent='';
@@ -114,7 +163,11 @@ async function exclusive(fn) {
     if($('submit')) $('submit').disabled=$('submit').dataset.disabled==='true';
   }
 }
-$('form').addEventListener('input',()=>{ $('warning').textContent=''; });
+$('form').addEventListener('input',event=>{
+  $('warning').textContent='';
+  discardWarned=false;
+  if(event.target.matches('textarea:not([data-kept]),input:not([type]),input[type=text]')) typedFields.add(event.target);
+});
 let composingField=null;
 $('form').addEventListener('compositionstart',event=>{composingField=event.target;});
 $('form').addEventListener('compositionend',()=>{composingField=null;});
@@ -127,12 +180,17 @@ $('form').addEventListener('submit',event=>{
   event.preventDefault();
   if(submitDialog) exclusive(()=>submitDialog(Object.fromEntries(new FormData($('form')))));
 });
-async function change(action,args,message,onSaved) {
+async function change(action,args,message,onSaved,undo='') {
   let result;
   try { result=await api(action,args); }
   catch(err) {
-    if(args.op_id?.startsWith('entry-')&&(err instanceof TypeError||err instanceof SyntaxError)) {
-      throw Error('保存結果を確認できません。別の入力に切り替えず、同じ内容でもう一度登録してください。重複して登録されません。');
+    if(action!=='undo_entry'&&args.op_id?.startsWith('entry-')) {
+      if(err instanceof TypeError||err instanceof SyntaxError) {
+        throw Object.assign(Error('保存結果を確認できません。別の入力に切り替えず、同じ内容でもう一度登録してください。重複して登録されません。'),{unknown:true});
+      }
+      if(err.message.startsWith('同じ操作ID')) {
+        throw Error('変更前の内容で登録済みです。入力を破棄して画面を更新し、一覧の「操作」から直してください。');
+      }
     }
     throw err;
   }
@@ -150,7 +208,7 @@ async function change(action,args,message,onSaved) {
   }
   if(latestReply) afterCloseFocus=$('reply-result');
   $('editor').close();
-  notify(result.journal_warning || message, !!result.journal_warning);
+  notify(result.journal_warning || message, !!result.journal_warning, undo);
   return result;
 }
 let serial=0;
@@ -165,8 +223,8 @@ async function refresh(auto=false) {
   $('refresh').innerHTML=icon('refresh');
   const counts={inbox:data.candidates.length,wait:due().length+updates().length,
     jobs:Object.values(data.brief.jobs).filter(j=>jobForReview(j)||['returned','failed'].includes(j.state)).length};
-  const navHTML=Object.entries(pages).map(([k,v])=>
-    `<button data-do="page" data-id="${k}" ${page===k?'aria-current="page"':''}>${icon(k)}${v}${counts[k]?`<b>${counts[k]}</b>`:''}</button>`).join('');
+  const navHTML=navGroups.map(([name,ids])=>`<div role="group" aria-label="${name}"><small aria-hidden="true">${name}</small>${ids.map(k=>
+    `<button data-do="page" data-id="${k}" ${page===k?'aria-current="page"':''}>${icon(k)}${pages[k]}${counts[k]?`<b>${counts[k]}</b>`:''}</button>`).join('')}</div>`).join('');
   $('connection').innerHTML=`<span class="dot"></span>${data.demo?'デモモード':data.privacy.ai_endpoint?'AI 支援あり':data.privacy.sources.length?'業務連携あり':'ローカルのみ'}`;
   document.title=`${pages[page]} — Dayloop`;
   let body;
@@ -183,28 +241,57 @@ async function refresh(auto=false) {
   else if(page==='rules') body=rulesPage(await api('learned_rules'));
   else if(page==='settings') body=settingsPage(await api('history'));
   else body={today:todayPage,inbox:inboxPage,wait:waitPage}[page]();
+  if(lineComposing&&$('today-line')) {
+    // Replacing the field would drop the conversion in progress.
+    await new Promise(done=>$('today-line').addEventListener('compositionend',()=>setTimeout(done),{once:true}));
+    if(auto&&(busy||$('editor').open)) return;
+  }
   if(n===serial) {
+    const line=document.activeElement?.id==='today-line'?document.activeElement:null;
+    const caret=line&&[line.selectionStart,line.selectionEnd];
     $('nav').innerHTML=navHTML;
     $('body').innerHTML=(page==='today'?'':registrationPanel()+replyPanel(true))+body;
+    if($('today-line')) $('today-line').value=todayLine;
     bindTodayEntry();
+    keepRowHeights();
+    placeTimeline();
+    if(caret&&$('today-line')) {
+      $('today-line').focus({preventScroll:true});
+      $('today-line').setSelectionRange(...caret);
+    }
   }
 }
 const updates = () => data.questions.filter(q=>q.kind==='commitment_update');
 const taskMeta = t => [t.estimate_min?`${t.estimate_min}分`:'見積なし',
-  t.due ? (t.due===data.date?'本日期限':`期限 ${t.due}`):'',
+  t.due?dueText(t.due):'',
   data.portfolio.requested_at[t.id]?'回答希望 '+fmt(data.portfolio.requested_at[t.id]):'',
   t.carried_count?`持ち越し ${t.carried_count}回`:'', t.state_reason].filter(Boolean).join('　');
-function taskItem(t) {
+// The promise opens from here because the 相手待ち panel leaves out what a row already shows.
+function waitLine(link) {
+  const missing=link.missing_items?.length?`（未回答 ${link.missing_items.join('、')}）`:'';
+  return `<button type="button" class="wait-line" data-do="promise" data-id="${e(link.id)}">相手待ち　${e(link.counterparty)} / ${e(link.request)}${e(missing)}${link.next_check?` ・ ${isDue(link)?'確認時刻を過ぎています':'確認'} ${e(fmt(link.next_check))}`:''}&nbsp;›</button>`;
+}
+function taskItem(t,clockAbove=false) {
   const open=isOpen(t), waiting=open && isBlocked(t);
   const job=data.brief.jobs[t.id];
   const paused=data.resumes.items.some(r=>r.id===t.id);
   const dependent=data.capacity.dependency_notes[t.id];
-  return `<div class="item ${t.state==='done'?'done':''}">
-    <div class="title"><strong>${e(t.title)}</strong><small class="${open && t.due && t.due<data.date?'danger':''}">${e(taskMeta(t))}</small></div>
-    ${job?btn('jobs-open','AI依頼 ・ '+jobStates[job.state],job.id,'plain'):badge(waiting?'相手待ち':dependent?'先行作業あり':paused?'中断中':data.brief.checks[t.id]?.answered?'日中確認済み':states[t.state],waiting||!!dependent)}
-    ${open&&t.state==='in_progress'&&!waiting&&!dependent?clockButton(t):''}
+  const links=waiting?data.blockers[t.id]||[]:[];
+  const ready=open&&!waiting&&!dependent&&!job;
+  const startable=ready&&!paused&&t.state==='planned'&&data.capacity.calendar_status!=='off';
+  const answered=data.brief.checks[t.id]?.answered;
+  return `<div class="item task ${t.state==='done'?'done':''}" data-task="${e(t.id)}">
+    ${ready?`<button type="button" class="check" data-do="done" data-id="${e(t.id)}" aria-label="「${e(t.title)}」を完了にする" title="完了にする">${icon('check')}</button>`:
+      `<span class="check${open?' held':''}" aria-hidden="true">${t.state==='done'?icon('check'):open?icon(job?'jobs':'wait'):''}</span>`}
+    <div class="title"><strong>${e(t.title)}</strong><small class="${open && t.due && t.due<data.date?'danger':''}">${e(taskMeta(t))}</small>
+      ${links.map(waitLine).join('')}${open&&dependent?`<small class="wait-line">${e(dependent)}</small>`:''}</div>
+    ${job?btn('jobs-open','AI依頼 ・ '+jobStates[job.state],job.id,'plain'):links.length||startable&&!answered?'':badge(waiting?'相手待ち':dependent?'先行作業あり':paused?'中断中':answered?'日中確認済み':states[t.state],waiting||!!dependent)}
+    ${startable?btn('start','開始',t.id):''}
+    ${links.length===1?btn('reply','返答あり',links[0].id):links.length?btn('page','返答を確認','wait'):''}
+    ${open&&t.state==='in_progress'&&!waiting&&!dependent&&!clockAbove?clockButton(t):''}
     ${open?btn('edit-task','操作',t.id):
-      replyDrafts.has(t.id)?btn('reply-open','返信案を開く',t.id):''}</div>`;
+      (replyDrafts.has(t.id)?btn('reply-open','返信案を開く',t.id):'')+
+      (t.state==='done'&&!closed()?btn('reopen','元に戻す',t.id,'plain'):'')}</div>`;
 }
 function focus(t) {
   if(t&&t.id===registration?.task?.id&&t.state==='planned') return '';
@@ -266,9 +353,67 @@ function replanDialog() {
     ${list(p.overflow,'要調整 ・ 持ち越しや分割を検討') + list(p.unestimated,'見積がありません')}
     <small>選んで記録するまで予定は変わりません。</small>`,'',null);
 }
+const opened=new Map();
+// Rows stay where they are while the user ticks them off, until the page is shown again.
+let rowOrder=[];
+const heldDone=new Map();
+function holdRows(id) {
+  const rows=[...document.querySelectorAll('[data-task]')].filter(row=>!row.closest('details'));
+  rowOrder=rows.map(row=>row.dataset.task);
+  const row=rows.find(r=>r.dataset.task===id);
+  if(row) heldDone.set(id,row.offsetHeight);
+}
+function keepRowHeights() {
+  for(const row of document.querySelectorAll('.item.task.done')) {
+    if(heldDone.has(row.dataset.task)) row.style.minHeight=heldDone.get(row.dataset.task)+'px';
+  }
+}
+function releaseRows() {
+  rowOrder=[]; heldDone.clear();
+}
+function byHeldRow(a,b) {
+  const place=t=>rowOrder.includes(t.id)?rowOrder.indexOf(t.id):rowOrder.length;
+  return place(a)-place(b);
+}
+function doneTasks(ts) {
+  if(!ts.length) return '';
+  return `<details id="done-tasks" ${opened.get('done-tasks')?'open':''}><summary>完了　${ts.length}件</summary>${ts.map(t=>taskItem(t)).join('')}</details>`;
+}
+// Narrow windows fold these panels, so the brief must say whatever needs attention.
+function foldPanel(id,title,brief,action,body,attention=false) {
+  const kept=opened.get(id);
+  // A panel folded while all was well opens again once something needs attention.
+  const open=kept&&(kept.attention||!attention)?kept.open:attention;
+  return `<section id="${id}" class="fold ${open?'open':''}" ${attention?'data-attention':''}><div class="spread"><h2>${title}</h2>
+    <button type="button" class="fold-toggle" aria-expanded="${open}" aria-controls="${id}-body"><span class="sr-only">${title}　</span>${e(brief)}</button>${action}</div>
+    <div id="${id}-body" class="fold-body">${body}</div></section>`;
+}
+document.addEventListener('toggle',event=>{
+  if(event.target.id==='done-tasks') opened.set('done-tasks',event.target.open);
+},true);
+document.addEventListener('click',event=>{
+  const button=event.target.closest('.fold-toggle');
+  if(!button) return;
+  const panel=button.closest('.fold'), open=panel.classList.toggle('open');
+  button.setAttribute('aria-expanded',open);
+  opened.set(panel.id,{open,attention:panel.hasAttribute('data-attention')});
+});
 function todayPage() {
-  const ts=data.tasks, done=ts.filter(t=>t.state==='done').length;
+  const ts=data.tasks;
+  const finished=ts.filter(t=>t.state==='done'&&!replyDrafts.has(t.id)&&(closed()||!heldDone.has(t.id)));
+  const listed=ts.filter(t=>!finished.includes(t)).sort(byHeldRow);
+  const onRows=new Set(ts.filter(isOpen).flatMap(t=>(data.blockers[t.id]||[]).map(link=>link.id)));
+  const waits=active().filter(c=>!onRows.has(c.id));
+  const cap=data.capacity, tight=!!(cap.shortage_min||cap.overflow.length||cap.booking_alerts.length||cap.uncertain.length||cap.invalid_events);
+  const syncTrouble=recent().some(s=>s.status!=='success');
+  const lateWaits=waits.filter(isDue).length;
+  const calendarCount=data.events.length+data.calendar.busy.length;
   const first=!closed()&&!ts.length&&!data.brief.decision&&!data.submission_checks.length&&data.capacity.calendar_status!=='off';
+  // Nothing has ever been registered, so panels that could only show zero stay away.
+  const blank=first&&!data.has_tasks&&!data.commitments.length&&!data.candidates.length&&
+    !data.portfolio.deliveries.length&&!data.source_sync.length;
+  const lead=closed()&&data.submission_checks.length?'':first?todayEntry(true):leadingDecision();
+  const current=data.next_task, clockAbove=current?.state==='in_progress'&&lead.includes(clockButton(current))?current.id:null;
   const checks=due().length+updates().length;
   const eventTime=stamp=>{
     const d=new Date(stamp);
@@ -279,36 +424,34 @@ function todayPage() {
   const events=data.events.map(x=>`<div class="item"><time>${e(eventTime(x.start))}〜${e(eventTime(x.end))}</time><div class="title"><strong>${e(x.subject)}</strong><small>${e(x.location||'')}</small></div></div>`).join('');
   const verifying=data.brief.decision?.kind==='verify'?data.brief.decision.id:null;
   const showChecks=!closed()&&data.submission_checks.some(d=>d.follow_up||(d.id!==verifying&&new Date(d.deadline)<planningNow()));
-  const planButton=closed()?badge('終了済み'):data.brief.plan_changed?btn('plan','変更後の計画を確認',data.date,'small'):
-    data.day?.plan_confirmed_at?badge('計画確定'):btn('plan','計画を確定',data.date,'small');
   return `<div class="layout"><div class="column">
     ${closed()&&data.submission_checks.length?submissionPanel(data.submission_checks,true):''}
     ${registrationPanel()}
     ${latestReply?replyPanel():''}
-    ${closed()&&data.submission_checks.length?'':first?todayEntry(true):leadingDecision()}
+    ${lead}
     ${latestReply?'':replyPanel()}
     ${showChecks?submissionPanel(data.submission_checks):''}
     ${resumePanel()}
     ${impactEntry()}
     ${previousList()}
-    ${first?'':todayEntry(false)}
     ${checks?`<div class="alert spread">確認する依頼 ${due().length}件・変更提案 ${updates().length}件${btn('page','内容を見る','wait','plain')}</div>`:''}
-    <section><div class="spread"><h2>今日のタスク　${ts.length}</h2>
-      <div class="row">${closed()?'':btn('preview-day','仮計画を見る','','plain')}${planButton}</div></div>
-      ${ts.map(taskItem).join('')||empty('まだタスクがありません。')}
-      <footer>${btn('page','未計画を見る','inbox','plain')}${closed()&&!checks?'':btn('closure','終業前の確認',data.date)}</footer>
-    </section>${deadlinePanel()}${deliveryPanel()}</div>
+    ${blank?'':`<section><div class="spread"><h2>今日のタスク　${ts.length}</h2>${btn('page','未計画を見る','inbox','plain')}</div>
+      ${first?'':todayEntry(false)}
+      ${listed.map(t=>taskItem(t,t.id===clockAbove)).join('')||empty(ts.length?'残っている仕事はありません。':'まだタスクがありません。')}
+      ${doneTasks(finished)}
+    </section>${deliveryPanel()}`}</div>
     <div class="column">
-    ${data.demo?'<div class="alert">デモモード　15時の計画で試せます。サンプル専用の一時フォルダを使い、外部連携は無効です。</div>':!data.initialized?`<div class="alert spread">外部連携はオフです。このまま手入力で使えます。${btn('page','利用方法を選ぶ','settings','plain')}</div>`:''}
-    <section><div class="spread"><h2>今日の進捗</h2><small>完了</small></div>
-    <div class="progress"><strong>${done} / ${ts.length}</strong><small>返答待ちで止まっている作業 ${data.waiting_count}件</small></div>
-    <progress aria-label="完了したタスク" max="${ts.length||1}" value="${done}"></progress>
-    ${capacityPanel(data.capacity)}</section>
-    <section><div class="spread"><h2>相手待ち</h2>${btn('page','一覧','wait','plain')}</div>
-      ${active().slice(0,3).map(promiseItem).join('')||empty('次に確認する約束はありません。')}
-      ${btn('new-wait','＋ 約束を追加','','plain')}</section>
-    <section><h2>カレンダー</h2>${calendarPanel(data.calendar,events)}</section>
-    <section><div class="spread"><h2>受信箱</h2>${btn('page','開く','inbox','plain')}</div><p>新しい候補 ${data.candidates.length}件</p>${syncStatus()}</section>
+    ${dayRail()}
+    ${data.demo?demoGuide():!data.initialized?`<div class="alert spread">外部連携はオフです。このまま手入力で使えます。${btn('page','利用方法を選ぶ','settings','plain')}</div>`:''}
+    ${foldPanel('progress-panel','今日の時間',timeBrief(cap)+(tight?' ・ 要調整':''),'',dayTimeline()+capacityPanel(cap),tight)}
+    ${blank?'':foldPanel('wait-panel','相手待ち',(onRows.size?waits.length?`ほか ${waits.length}件`:'ほかになし':`${waits.length}件`)+(lateWaits?` ・ 確認時刻 ${lateWaits}件`:''),btn('page','一覧','wait','plain'),`
+      ${onRows.size?`<small>${onRows.size}件は「今日のタスク」の行に表示しています。</small>`:''}
+      ${waits.slice(0,3).map(promiseItem).join('')||(onRows.size?'':empty('次に確認する約束はありません。'))}
+      <p>${btn('new-wait','＋ 約束を追加','','plain')}</p>`,lateWaits>0)}
+    ${foldPanel('calendar-panel','カレンダー',data.calendar.off?'休業日':knownCalendar(data.calendar.status)?`予定 ${calendarCount}件`:calendarLabels[data.calendar.status],'',
+      calendarPanel(data.calendar,events),['failed','partial'].includes(data.calendar.status))}
+    ${blank?'':foldPanel('inbox-panel','受信箱',`候補 ${data.candidates.length}件${syncTrouble?' ・ 取込を確認':''}`,btn('page','開く','inbox','plain'),
+      `<p>新しい候補 ${data.candidates.length}件</p>${syncStatus()}`,syncTrouble)}
     </div></div>`;
 }
 function syncStatus() {
@@ -676,7 +819,7 @@ function taskDialog(t,links,closeDate) {
       if(f.action==='continue_waiting') Object.assign(args,{expected_links:links,confirmed:true});
       if(f.reason) args.reason=f.reason;
       if(f.titles) args.titles=f.titles.split('\n').map(v=>v.trim()).filter(Boolean);
-      await change(f.action,args,'仕事の状態を更新しました');
+      await change(f.action,args,'仕事の状態を更新しました',null,f.action==='finish_task'&&!closeDate?undoFinish(t.id):'');
       if(closeDate) await closure(closeDate);
     });
   $('task-action').reopen=()=>taskDialog(t,links,closeDate);
@@ -695,9 +838,21 @@ async function closure(date) {
   const q=view.questions[0];
   if(q) {
     const t=view.open.find(item=>item.id===q.target_id);
-    if(t) return taskDialog(t,q.kind==='waiting_task'?q.options[0].args.expected_links:null,date);
-    if(q.kind==='commitment_check') return promiseDialog(promise(q.target_id));
-    if(q.kind==='commitment_update') return updateDialog(q);
+    const shown=t?[taskDialog(t,q.kind==='waiting_task'?q.options[0].args.expected_links:null,date)]:
+      q.kind==='commitment_check'?[await promiseDialog(promise(q.target_id))]:
+      q.kind==='commitment_update'?[updateDialog(q)]:null;
+    if(shown) {
+      // One question shows at a time, so the dialog says how many are left before the day can close.
+      const left=`<p class="closing-step">${date===data.date?'終業前の確認':e(shortDay(date))+' の確認'} ・ 残り ${view.questions.length}件</p>`;
+      const mark=()=>{
+        $('fields').insertAdjacentHTML('afterbegin',left);
+        // Coming back from a reply draft draws the question again.
+        const action=$('task-action'), again=action?.reopen;
+        if(again) action.reopen=()=>{ again(); mark(); };
+      };
+      mark();
+      return;
+    }
   }
   if(view.closed) { $('editor').close(); await refresh(); notify('すでに終了しています'); return; }
   dialog(date===data.date?'今日の記録を確定':'この日の記録を確定',
@@ -716,8 +871,9 @@ async function closure(date) {
   if(panel) panel.checks=view.submission_checks;
 }
 
+const undoFinish = id => btn('reopen','元に戻す',id);
 let timer;
-async function act(action,id) {
+async function act(action,id,row) {
   if(action.startsWith('reply-')) return replyAction(action,id);
   if(action.startsWith('forecast-')) return forecastAction(action,id);
   if(action.startsWith('report-')) return reportAction(action,id);
@@ -727,8 +883,8 @@ async function act(action,id) {
   if(action.startsWith('timing-')) return timingAction(action,id);
   const t=task(id);
   switch(action) {
-    case 'onboard': $('editor').close(); page='settings'; return refresh();
-    case 'page': registration=null; latestReply=null; page=id; await refresh(); window.scrollTo(0,0); return;
+    case 'onboard': $('editor').close(); goTo('settings'); return refresh();
+    case 'page': return showPage(id);
     case 'sync': {
       const p=data.privacy;
       const live=p.sources.filter(k=>!k.startsWith('web-')).map(k=>sources[k]);
@@ -749,9 +905,11 @@ async function act(action,id) {
           } finally { if($('submit').textContent==='取込中…') $('submit').textContent='取り込む'; }
         });
     }
-    case 'refresh': await refresh(); notify('更新しました'); return;
+    case 'refresh': releaseRows(); await refresh(); notify('更新しました'); return;
     case 'new': return newTask();
     case 'preview-entry': return previewEntry();
+    case 'register-line': return registerLine();
+    case 'undo-entry': return undoEntry(id);
     case 'compare': return compareEntry();
     case 'resume-entry': return restoreEntry(heldEntries.get(id));
     case 'discard-entry': return discardEntry(id);
@@ -804,7 +962,8 @@ async function act(action,id) {
     case 'plan-registered':
       return change('schedule_task',{id,date:data.date},'今日の予定に入れました',t=>{registration={task:t};});
     case 'more-entry': return newTask();
-    case 'done': return ask('仕事を完了しますか',t.title,'完了する',()=>change('finish_task',{id},'完了しました'));
+    case 'done': holdRows(id); return change('finish_task',{id},`「${t.title}」を完了しました`,null,row?'':undoFinish(id));
+    case 'reopen': return change('reopen_task',{id},`「${t?.title??'仕事'}」を完了前に戻しました`);
     case 'plan': return showPlan(id);
     case 'preview-day': await refresh(); return dayPreview();
     case 'resume': return resumeTask(id);
@@ -844,12 +1003,44 @@ async function act(action,id) {
       });
   }
 }
+let lastShift={at:-Infinity};
+const followUp={done:'reopen',reopen:'done',start:'edit-task'};
+const shifts=[...Object.keys(followUp),'register-line','undo-entry'];
+document.addEventListener('keydown',event=>{
+  if(event.repeat&&event.key==='Enter'&&event.target.closest('#body :is(button,summary)')) event.preventDefault();
+});
 document.addEventListener('click',event=>{
   const b=event.target.closest('button[data-do]');
   if(!b) return;
   if(b.dataset.do==='cancel') { cancelDialog(); return; }
   if(!data && b.dataset.do!=='refresh') return;
-  exclusive(()=>act(b.dataset.do,b.dataset.id||''));
+  const {do:action,id=''}=b.dataset;
+  // These actions put another button under the pointer. A double click must not press it.
+  const {timeStamp:at,clientX:x,clientY:y}=event;
+  if(event.detail&&at-lastShift.at<lastShift.hold&&Math.hypot(x-lastShift.x,y-lastShift.y)<12) return;
+  // Finishing a task moves the next one's circle here, so that wait is longer.
+  if(shifts.includes(action)) lastShift={at,x,y,hold:action==='done'?1500:600};
+  const openRows=()=>[...document.querySelectorAll('.item.task [data-do=edit-task]')];
+  const order=openRows().map(x=>x.dataset.id), place=order.indexOf(id);
+  const rowTop=()=>[...document.querySelectorAll('[data-task]')].find(r=>r.dataset.task===id)?.getBoundingClientRect().top;
+  const top=b.closest('[data-task]')&&rowTop();
+  exclusive(()=>act(action,id,b.closest('[data-task]'))).then(()=>{
+    if(top!=null&&followUp[action]&&rowTop()!=null) {
+      // The guidance card above can change its height. Keep the rows under the pointer.
+      window.scrollBy({top:rowTop()-top,behavior:'instant'});
+      if(action==='done'&&Math.abs(rowTop()-top)<3) lastShift.hold=0;
+    }
+    if(event.detail||!followUp[action]||b.isConnected||$('editor').open) return;
+    if(action==='done') {
+      // Not the next circle: a second Enter would finish that task too.
+      const near=[...order.slice(place+1),...order.slice(0,Math.max(place,0)).reverse()];
+      const rows=openRows(), following=near.map(x=>rows.find(r=>r.dataset.id===x)).find(Boolean);
+      const undo=document.querySelector(`.item.task [data-do=reopen][data-id="${CSS.escape(id)}"]`);
+      return (following||undo?.closest('details:not([open])')?.querySelector('summary')||undo)?.focus();
+    }
+    const next=[...document.querySelectorAll('.item.task button')].filter(x=>x.dataset.id===id);
+    (next.find(x=>x.dataset.do===followUp[action])||next[0])?.focus();
+  });
 });
 document.addEventListener('change',event=>{
   if(event.target.id==='ai') {
@@ -871,12 +1062,17 @@ refresh().then(()=>{
       ()=>change('permissions',{confirmed:true,settings:{sources:[],ai_endpoint:null,body:false}},'ローカルで開始しました'));
   }
 }).catch(err=>{ $('body').textContent='読み込めませんでした。Dayloop を開き直してください。';issue(err); });
+const heldFold = () => document.activeElement?.matches('.fold-toggle')?document.activeElement.closest('.fold').id:null;
 timer=setInterval(async()=>{
   if(busy||refreshing||document.hidden) return;
   if($('editor').open&&$('reminder-notice')) return updateMonitor($('reminder-notice'));
-  if($('editor').open||!['today','wait'].includes(page)||document.activeElement?.closest('#body')) return;
+  if($('editor').open||!['today','wait'].includes(page)||document.activeElement?.closest('#body')&&!heldFold()) return;
   refreshing=true;
-  try { await refresh(true); } catch { clearInterval(timer); notify('接続が終了しました。Dayloopを開き直してください。',true); }
+  const held=heldFold();
+  try {
+    await refresh(true);
+    if(held&&document.activeElement===document.body) $(held)?.querySelector('.fold-toggle').focus({preventScroll:true});
+  } catch { clearInterval(timer); notify('接続が終了しました。Dayloopを開き直してください。',true); }
   finally { refreshing=false; }
 },30000);
 

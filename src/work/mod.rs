@@ -24,6 +24,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
+pub(crate) use delivery::ensure_unsubmitted;
 pub(crate) use delivery::needs_review;
 pub(crate) use delivery::portfolio;
 pub(crate) use delivery::protected;
@@ -67,6 +68,17 @@ fn fingerprint(value: &Value) -> String {
             (h ^ u128::from(b)).wrapping_mul(0x0000000001000000000000000000013b)
         });
     format!("view1:{hash:032x}")
+}
+
+/// The user took back a completion, so a closed source no longer proves it.
+pub(crate) fn distrust_source(store: &Store, source_ref: &str) -> Result<()> {
+    if !source_distrusted(store, source_ref)? {
+        save(store, "reopened_source", "set", json!({"id":source_ref}), Some("本人が完了を取り消し"), None)?;
+    }
+    Ok(())
+}
+pub(crate) fn source_distrusted(store: &Store, source_ref: &str) -> Result<bool> {
+    Ok(find(store, "reopened_source", source_ref)?.is_some())
 }
 
 fn uid() -> String {

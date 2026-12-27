@@ -157,7 +157,7 @@ def entry_guards(ledger, browser, shots, before, case):
             click(tab, "#refresh")
             expect(line).to_have_value(invalid)
             line.fill(SENTENCE)
-            line.press("Enter")
+            click(tab, "[data-do=preview-entry]")
             expect(tab.locator("#fields [name=title]")).to_have_value("見積書を確認する")
             tab.keyboard.press("Escape")
             expect(editor).to_be_hidden()
@@ -179,6 +179,7 @@ def entry_guards(ledger, browser, shots, before, case):
             assert "parse_entry" not in actions, actions
             expect(editor).to_be_hidden()
             # Holding Enter while focus moves to the draft cannot submit it.
+            preview.focus()
             tab.keyboard.down("Enter")
             expect(editor).to_be_visible()
             tab.keyboard.down("Enter")

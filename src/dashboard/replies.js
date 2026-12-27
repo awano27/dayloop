@@ -49,7 +49,7 @@ function openReply(r,back) {
   if(!replyDrafts.has(r.id)) throw Error('このタブに返信案がありません。');
   dialog('返信案を確認',`<h3>${e(r.title)}</h3><small>${e(replyWhen(r))}</small>
     <p>${r.recorded_at?'返信済み（本人の記録）':'返信は未送信です。Dayloopからは送信しません。'}</p>
-    <label>返信案<textarea id="saved-reply" rows="6" maxlength="4000"></textarea></label>
+    <label>返信案<textarea id="saved-reply" data-kept rows="6" maxlength="4000"></textarea></label>
     <small>${replyScope}</small>
     ${replyButtons(r,true)}<p id="saved-copy" role="status"></p>`,'',null,back);
   const field=$('saved-reply');
