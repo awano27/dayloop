@@ -88,8 +88,12 @@ $('editor').addEventListener('close',()=>{
     target.scrollIntoView({block:'nearest'});
     return;
   }
-  const controls=[...document.querySelectorAll('button[data-do]')];
-  const prior=controls.find(b=>!b.closest('dialog') && b.dataset.do===opener?.do && b.dataset.id===opener?.id);
+  const controls=[...document.querySelectorAll('button[data-do]')].filter(b=>!b.closest('dialog'));
+  // The time strip repeats actions that rows and panels also offer, so the same data set wins over the same action.
+  const keys=Object.keys(opener||{});
+  const twin=b=>Object.keys(b.dataset).length===keys.length&&keys.every(key=>b.dataset[key]===opener[key]);
+  const alike=b=>b.dataset.do===opener?.do&&b.dataset.id===opener?.id;
+  const prior=controls.find(twin)||controls.find(b=>alike(b)&&!b.closest('.timeline'))||controls.find(alike);
   (prior||document.querySelector('nav [aria-current]'))?.focus({preventScroll:true});
 });
 const active = () => data.commitments.filter(isActive).sort((a,b)=>new Date(a.next_check)-new Date(b.next_check));
