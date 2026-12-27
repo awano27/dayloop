@@ -479,6 +479,7 @@ def narrow_panels_fold(ledger, browser, shots):
 
 
 def refresh_keeps_an_opened_panel(ledger, browser, shots):
+    ledger.cli("add", "見積書を確認する", "--estimate", "20")
     with ledger.screen(browser, width=390) as tab:
         begin(tab)
         tab.clock.install()

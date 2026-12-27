@@ -41,9 +41,9 @@ def verify_launches(exe, env, shots):
                         tab.locator("nav [data-id=inbox]").click()
                         expect(tab.locator("[data-do=sync]")).to_have_count(0)
                     else:
-                        expect(tab.locator("dialog")).to_be_visible()
+                        expect(tab.locator("#editor")).to_be_visible()
                         tab.get_by_role("button", name="ローカルで始める").click()
-                        expect(tab.locator("dialog")).not_to_be_visible()
+                        expect(tab.locator("#editor")).not_to_be_visible()
                         assert Path(isolated["DAYLOOP_HOME"], "permissions.toml").exists()
                         tab.locator("[data-do=new]").first.click()
                         tab.locator("[name=title]").fill("相手待ちで終業する例")
