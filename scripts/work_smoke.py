@@ -13,7 +13,6 @@ from pathlib import Path
 from playwright.sync_api import expect, sync_playwright
 from worker_demo import worker_call
 
-
 class Ledger:
     def __init__(self, root, exe):
         self.root = Path(root)
@@ -100,6 +99,18 @@ def page(tab, key):
 def submit(tab):
     click(tab, "#submit")
     expect(tab.locator("#editor")).not_to_be_visible()
+
+
+@contextmanager
+def closing(tab):
+    # The page hands focus back in the dialog's close event, a frame after the dialog hides.
+    # Focus that a test takes before that event is lost again.
+    tab.evaluate("""() => {
+        window.editorClosed = false;
+        document.getElementById('editor').addEventListener('close', () => { window.editorClosed = true; }, {once: true});
+    }""")
+    yield
+    tab.wait_for_function("() => window.editorClosed")
 
 
 def fill(tab, **values):
@@ -276,7 +287,8 @@ def impact(ledger, browser, shots):
         assert "別のレビュー依頼" in manual["brief"]["draft"]
         tab.keyboard.press("Escape")
         expect(tab.locator("#fields [name=title]")).to_have_value("別のレビュー依頼")
-        click(tab, "#fields [data-do=discard-entry]")
+        with closing(tab):
+            click(tab, "#fields [data-do=discard-entry]")
         expect(tab.locator("#editor")).not_to_be_visible()
         assert ledger.work("portfolio") == original
 

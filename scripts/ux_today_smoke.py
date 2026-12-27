@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
-from work_smoke import Ledger, click, fill, fits, page, ready, submit
+from work_smoke import Ledger, click, closing, fill, fits, page, ready, submit
 
 TASKS = ["週次報告を作成する", "契約書の修正案をレビューする", "採用面接の評価を書く", "経費を精算する"]
 
@@ -107,8 +107,8 @@ def repeated_click_and_keyboard(ledger, browser, shots):
             tab.keyboard.press("Enter")
             ready(tab)
         assert state(tab, TASKS[3]) == "in_progress"
-        tab.keyboard.press("Escape")
-        expect(tab.locator("#editor")).to_be_hidden()
+        with closing(tab):
+            tab.keyboard.press("Escape")
         tab.locator(".focus [data-do=done]").focus()
         tab.keyboard.press("Enter")
         ready(tab)
