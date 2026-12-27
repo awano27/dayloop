@@ -69,30 +69,35 @@ function dayTimeline() {
   const spans=[
     ...cal.busy.map(m=>({kind:'meeting',from:minutesOf(m.start),to:minutesOf(m.end),label:m.subject})),
     ...data.events.map(x=>({kind:'meeting',from:minutesToday(x.start),to:minutesToday(x.end),label:x.subject})),
-    ...cap.reservations.map(s=>({kind:'hold',from:minutesOf(s.start),to:minutesOf(s.end),label:s.title})),
-    ...cap.booking_holds.map(s=>({kind:'buffer',from:minutesOf(s.start),to:minutesOf(s.end),label:s.title})),
-    ...cap.slots.map(s=>({kind:'work',from:minutesOf(s.start),to:minutesOf(s.end),label:s.title})),
+    ...cap.reservations.map(s=>({kind:'hold',from:minutesOf(s.start),to:minutesOf(s.end),label:s.title,id:s.id})),
+    ...cap.booking_holds.map(s=>({kind:'buffer',from:minutesOf(s.start),to:minutesOf(s.end),label:s.title,id:s.id})),
+    ...cap.slots.map(s=>({kind:'work',from:minutesOf(s.start),to:minutesOf(s.end),label:s.title,id:s.id})),
   ].filter(s=>s.from!=null&&s.to!=null&&s.to>from&&s.from<to&&s.to>s.from)
     .map(s=>({...s,from:Math.max(s.from,from),to:Math.min(s.to,to)})).sort((a,b)=>a.from-b.from);
   const clock=m=>`${String(Math.floor(m/60)).padStart(2,'0')}:${String(m%60).padStart(2,'0')}`;
   const at=minutesToday(planningNow()), nowShown=!closed()&&at!=null&&at>=from&&at<=to;
-  const dues=cap.deadlines.map(d=>({at:minutesToday(d.deadline),label:`${d.recipient} / ${d.artifact}`}))
+  const dues=cap.deadlines.map(d=>({id:d.id,at:minutesToday(d.deadline),label:`${d.recipient} / ${d.artifact}`}))
     .filter(d=>d.at!=null&&d.at>=0&&d.at<1440).map(d=>({...d,pin:Math.min(Math.max(d.at,from),to)}));
+  // Deadlines on one spot share a mark, or only the last one could be pressed.
+  const flags=[...new Set(dues.map(d=>d.pin))].map(pin=>dues.filter(d=>d.pin===pin));
   const step=to-from>600?120:60;
   const ticks=[];
   for(let m=Math.ceil(from/step)*step;m<=to;m+=step) ticks.push(m);
   const used=[...new Set(spans.map(s=>s.kind))];
-  const spoken=[`${cal.start}〜${cal.end}`,nowShown?`現在 ${clock(at)}`:'',
-    ...spans.map(s=>`${clock(s.from)}〜${clock(s.to)} ${kinds[s.kind]} ${s.label}`),
-    ...dues.map(d=>`${clock(d.at)} 提出期限 ${d.label}`)].filter(Boolean).join('、');
-  return `<div class="timeline" data-from="${from}" data-to="${to}" role="img" aria-label="今日の時間割　${e(spoken)}">
+  // Each mark opens what it stands for. One the page cannot find opens the whole allocation.
+  const mark=(css,[action,id],place,text,inner='')=>
+    `<button type="button" class="${css}" data-do="${action}" data-id="${e(id)}" ${place} title="${e(text)}" aria-label="${e(text)}">${inner}</button>`;
+  const opens=s=>s.kind==='meeting'?['calendar',data.date]:task(s.id)?['edit-task',s.id]:['replan',''];
+  return `<div class="timeline" data-from="${from}" data-to="${to}" role="group" aria-label="今日の時間割　${e(`${cal.start}〜${cal.end}${nowShown?`、現在 ${clock(at)}`:''}`)}">
     <div class="lane">
       ${nowShown&&at>from?`<span class="seg past" data-from="${from}" data-to="${at}"></span>`:''}
-      ${spans.map(s=>`<span class="seg ${s.kind}" data-from="${s.from}" data-to="${s.to}" title="${e(`${clock(s.from)}〜${clock(s.to)}　${s.label}（${kinds[s.kind]}）`)}"><b>${e(s.label)}</b></span>`).join('')}
+      ${spans.map(s=>mark(`seg ${s.kind}`,opens(s),`data-from="${s.from}" data-to="${s.to}"`,
+        `${clock(s.from)}〜${clock(s.to)}　${s.label}（${kinds[s.kind]}）`,`<b>${e(s.label)}</b>`)).join('')}
     </div>
-    ${dues.map(d=>`<span class="due" data-at="${d.pin}" title="${e(`${clock(d.at)}　提出期限　${d.label}`)}"></span>`).join('')}
-    ${nowShown?`<span class="now" data-at="${at}"><i>${clock(at)}</i></span>`:''}
-    ${ticks.map(m=>`<span class="tick" data-at="${m}">${m/60}</span>`).join('')}
+    ${flags.map(group=>mark('due',group.length===1&&openDeliveries().some(x=>x.id===group[0].id)?['delivery',group[0].id]:['replan',''],
+      `data-at="${group[0].pin}"`,group.map(d=>`${clock(d.at)}　提出期限　${d.label}`).join('、'))).join('')}
+    ${nowShown?`<span class="now" data-at="${at}" aria-hidden="true"><i>${clock(at)}</i></span>`:''}
+    ${ticks.map(m=>`<span class="tick" data-at="${m}" aria-hidden="true">${m/60}</span>`).join('')}
   </div>
   ${used.length||dues.length?`<p class="legend" aria-hidden="true">${used.map(k=>`<span class="key ${k}">${kinds[k]}</span>`).join('')}${dues.length?'<span class="key due">提出期限</span>':''}</p>`:''}`;
 }
@@ -106,6 +111,7 @@ function placeTimeline() {
       span.style.left=share(span.dataset.from);
       span.style.width=`${(span.dataset.to-span.dataset.from)/length*100}%`;
       span.classList.toggle('tight',span.offsetWidth<44);
+      span.classList.toggle('slim',span.offsetWidth<24);
     }
   }
 }

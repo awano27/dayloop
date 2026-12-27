@@ -135,8 +135,9 @@ def time_strip(ledger, browser, shots):
         past = strip.locator(".seg.past").bounding_box()
         lane = strip.locator(".lane").bounding_box()
         assert abs(past["x"] - lane["x"]) < 1 and abs(past["width"] - lane["width"] * 2 / 3) < 2, (past, lane)
-        expect(strip).to_have_attribute("aria-label", "今日の時間割　09:00〜18:00、現在 15:00、15:15〜16:00 仮確保 提案書を作成して提出、"
-                                        "16:00〜16:30 予定 プロジェクト定例、17:00 提出期限 A社 / 提案書")
+        expect(strip).to_have_attribute("aria-label", "今日の時間割　09:00〜18:00、現在 15:00")
+        assert [mark.get_attribute("aria-label") for mark in strip.get_by_role("button").all()] == [
+            "15:15〜16:00　提案書を作成して提出（仮確保）", "16:00〜16:30　プロジェクト定例（予定）", "17:00　提出期限　A社 / 提案書"]
         expect(tab.locator("#progress-panel .legend")).to_have_text("仮確保予定提出期限")
         expect(tab.locator("#progress-panel .fold-toggle")).to_contain_text("空き 105分")
         fits(tab, "flow-strip", shots)
@@ -151,22 +152,56 @@ def time_strip(ledger, browser, shots):
         assert not errors, errors
 
 
+def strip_opens_what_it_shows(ledger, browser, shots):
+    opened = {".seg.meeting": "勤務枠と予定を確認", ".seg.hold": "提案書を作成して提出", ".due": "提出の約束を編集"}
+    with ledger.screen(browser, "demo") as tab:
+        strip = tab.locator("#progress-panel .timeline")
+        for mark, title in opened.items():
+            strip.locator(mark).click()
+            expect(tab.locator("#dialog-title")).to_have_text(title)
+            tab.keyboard.press("Escape")
+            expect(tab.locator("#editor")).to_be_hidden()
+            expect(strip.locator(mark)).to_be_focused()
+        tab.keyboard.press("Enter")
+        expect(tab.locator("#dialog-title")).to_have_text("提出の約束を編集")
+        tab.keyboard.press("Escape")
+        expect(tab.locator("#editor")).to_be_hidden()
+        panel = tab.locator("#calendar-panel [data-do=calendar]")
+        panel.click()
+        expect(tab.locator("#dialog-title")).to_have_text("勤務枠と予定を確認")
+        tab.keyboard.press("Escape")
+        expect(tab.locator("#editor")).to_be_hidden()
+        expect(panel).to_be_focused()
+
+        tab.set_viewport_size({"width": 390, "height": 800})
+        tab.locator("#progress-panel .fold-toggle").click()
+        # A narrow mark is wider to press than it looks, but never at a neighbour's expense.
+        for offset, title in ((lambda box: box["width"] + 5, "勤務枠と予定を確認"), (lambda box: -5, "提案書を作成して提出")):
+            meeting = strip.locator(".seg.meeting").bounding_box()
+            assert meeting["width"] < 24, meeting
+            tab.mouse.click(meeting["x"] + offset(meeting), meeting["y"] + meeting["height"] / 2)
+            expect(tab.locator("#editor")).to_be_visible()
+            expect(tab.locator("#dialog-title")).to_have_text(title)
+            tab.keyboard.press("Escape")
+            expect(tab.locator("#editor")).to_be_hidden()
+
+
 def strip_clips_other_days(ledger, browser, shots):
     with ledger.screen(browser, "demo") as tab:
         drawn = tab.evaluate("""() => {
           const day = new Date(data.date + 'T00:00'), at = hours => new Date(day.getTime() + hours * 3600000).toISOString();
           data.events = [{start: at(-2), end: at(26), subject: '終日研修'}];
-          data.capacity.deadlines = [{deadline: at(19), recipient: 'B社', artifact: '見積書'}, {deadline: at(41), recipient: 'C社', artifact: '報告'}];
+          data.capacity.deadlines = [{deadline: at(19), recipient: 'B社', artifact: '見積書'}, {deadline: at(20), recipient: 'D社', artifact: '契約書'}, {deadline: at(41), recipient: 'C社', artifact: '報告'}];
           const box = document.createElement('div');
           box.innerHTML = dayTimeline();
           const training = [...box.querySelectorAll('.seg.meeting')].find(seg => seg.title.includes('終日研修'));
           const due = [...box.querySelectorAll('.timeline .due')];
-          return {span: [training.dataset.from, training.dataset.to], due: due.map(d => [d.dataset.at, d.title]),
-            label: box.querySelector('.timeline').getAttribute('aria-label')};
+          return {span: [training.dataset.from, training.dataset.to], due: due.map(d => [d.dataset.at, d.title, d.dataset.do]),
+            label: training.getAttribute('aria-label')};
         }""")
         assert drawn["span"] == ["540", "1080"], drawn
-        assert drawn["due"] == [["1080", "19:00　提出期限　B社 / 見積書"]], drawn
-        assert "09:00〜18:00 予定 終日研修" in drawn["label"] and "19:00 提出期限 B社 / 見積書" in drawn["label"], drawn
+        assert drawn["due"] == [["1080", "19:00　提出期限　B社 / 見積書、20:00　提出期限　D社 / 契約書", "replan"]], drawn
+        assert drawn["label"] == "09:00〜18:00　終日研修（予定）", drawn
 
 
 def day_off_has_no_strip(ledger, browser, shots):
@@ -233,7 +268,7 @@ def demo_guide_ticks(ledger, browser, shots):
 
 
 CASES = [rail_follows_the_day, afternoon_rail, empty_day_keeps_a_current_step, closing_counts_down, time_strip,
-         strip_clips_other_days, day_off_has_no_strip, blank_ledger_is_quiet, planned_ahead_is_not_blank,
+         strip_opens_what_it_shows, strip_clips_other_days, day_off_has_no_strip, blank_ledger_is_quiet, planned_ahead_is_not_blank,
          waiting_alone_shows_its_panel, demo_guide_ticks]
 
 if __name__ == "__main__":
