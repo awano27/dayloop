@@ -254,6 +254,7 @@ async function refresh(auto=false) {
     if($('today-line')) $('today-line').value=todayLine;
     bindTodayEntry();
     keepRowHeights();
+    placeTimeline();
     if(caret&&$('today-line')) {
       $('today-line').focus({preventScroll:true});
       $('today-line').setSelectionRange(...caret);
@@ -398,7 +399,7 @@ document.addEventListener('click',event=>{
   opened.set(panel.id,{open,attention:panel.hasAttribute('data-attention')});
 });
 function todayPage() {
-  const ts=data.tasks, done=ts.filter(t=>t.state==='done').length;
+  const ts=data.tasks;
   const finished=ts.filter(t=>t.state==='done'&&!replyDrafts.has(t.id)&&(closed()||!heldDone.has(t.id)));
   const listed=ts.filter(t=>!finished.includes(t)).sort(byHeldRow);
   const onRows=new Set(ts.filter(isOpen).flatMap(t=>(data.blockers[t.id]||[]).map(link=>link.id)));
@@ -408,6 +409,9 @@ function todayPage() {
   const lateWaits=waits.filter(isDue).length;
   const calendarCount=data.events.length+data.calendar.busy.length;
   const first=!closed()&&!ts.length&&!data.brief.decision&&!data.submission_checks.length&&data.capacity.calendar_status!=='off';
+  // Nothing has ever been registered, so panels that could only show zero stay away.
+  const blank=first&&!data.commitments.length&&!data.backlog.length&&!data.candidates.length&&
+    !data.portfolio.deliveries.length&&!data.source_sync.length&&!data.brief.previous.length;
   const lead=closed()&&data.submission_checks.length?'':first?todayEntry(true):leadingDecision();
   const current=data.next_task, clockAbove=current?.state==='in_progress'&&lead.includes(clockButton(current))?current.id:null;
   const checks=due().length+updates().length;
@@ -420,8 +424,6 @@ function todayPage() {
   const events=data.events.map(x=>`<div class="item"><time>${e(eventTime(x.start))}〜${e(eventTime(x.end))}</time><div class="title"><strong>${e(x.subject)}</strong><small>${e(x.location||'')}</small></div></div>`).join('');
   const verifying=data.brief.decision?.kind==='verify'?data.brief.decision.id:null;
   const showChecks=!closed()&&data.submission_checks.some(d=>d.follow_up||(d.id!==verifying&&new Date(d.deadline)<planningNow()));
-  const planButton=closed()?badge('終了済み'):data.brief.plan_changed?btn('plan','変更後の計画を確認',data.date,'small'):
-    data.day?.plan_confirmed_at?badge('計画確定'):btn('plan','計画を確定',data.date,'small');
   return `<div class="layout"><div class="column">
     ${closed()&&data.submission_checks.length?submissionPanel(data.submission_checks,true):''}
     ${registrationPanel()}
@@ -433,26 +435,22 @@ function todayPage() {
     ${impactEntry()}
     ${previousList()}
     ${checks?`<div class="alert spread">確認する依頼 ${due().length}件・変更提案 ${updates().length}件${btn('page','内容を見る','wait','plain')}</div>`:''}
-    <section><div class="spread"><h2>今日のタスク　${ts.length}</h2>
-      <div class="row">${closed()?'':btn('preview-day','仮計画を見る','','plain')}${planButton}</div></div>
+    ${blank?'':`<section><div class="spread"><h2>今日のタスク　${ts.length}</h2>${btn('page','未計画を見る','inbox','plain')}</div>
       ${first?'':todayEntry(false)}
       ${listed.map(t=>taskItem(t,t.id===clockAbove)).join('')||empty(ts.length?'残っている仕事はありません。':'まだタスクがありません。')}
       ${doneTasks(finished)}
-      <footer>${btn('page','未計画を見る','inbox','plain')}${closed()&&!checks?'':btn('closure','終業前の確認',data.date)}</footer>
-    </section>${deliveryPanel()}</div>
+    </section>${deliveryPanel()}`}</div>
     <div class="column">
-    ${data.demo?'<div class="alert">デモモード　15時の計画で試せます。サンプル専用の一時フォルダを使い、外部連携は無効です。</div>':!data.initialized?`<div class="alert spread">外部連携はオフです。このまま手入力で使えます。${btn('page','利用方法を選ぶ','settings','plain')}</div>`:''}
-    ${foldPanel('progress-panel','今日の進捗',`完了 ${done} / ${ts.length}${tight?' ・ 要調整':''}`,'',`
-    <div class="progress"><strong>${done} / ${ts.length}</strong><small>完了 ・ 返答待ちで止まっている作業 ${data.waiting_count}件</small></div>
-    <progress aria-label="完了したタスク" max="${ts.length||1}" value="${done}"></progress>
-    ${capacityPanel(cap)}`,tight)}
-    ${foldPanel('wait-panel','相手待ち',(onRows.size?waits.length?`ほか ${waits.length}件`:'ほかになし':`${waits.length}件`)+(lateWaits?` ・ 確認時刻 ${lateWaits}件`:''),btn('page','一覧','wait','plain'),`
+    ${dayRail(checks)}
+    ${data.demo?demoGuide():!data.initialized?`<div class="alert spread">外部連携はオフです。このまま手入力で使えます。${btn('page','利用方法を選ぶ','settings','plain')}</div>`:''}
+    ${foldPanel('progress-panel','今日の時間',timeBrief(cap)+(tight?' ・ 要調整':''),'',dayTimeline()+capacityPanel(cap),tight)}
+    ${blank?'':foldPanel('wait-panel','相手待ち',(onRows.size?waits.length?`ほか ${waits.length}件`:'ほかになし':`${waits.length}件`)+(lateWaits?` ・ 確認時刻 ${lateWaits}件`:''),btn('page','一覧','wait','plain'),`
       ${onRows.size?`<small>${onRows.size}件は「今日のタスク」の行に表示しています。</small>`:''}
       ${waits.slice(0,3).map(promiseItem).join('')||(onRows.size?'':empty('次に確認する約束はありません。'))}
       <p>${btn('new-wait','＋ 約束を追加','','plain')}</p>`,lateWaits>0)}
     ${foldPanel('calendar-panel','カレンダー',data.calendar.off?'休業日':knownCalendar(data.calendar.status)?`予定 ${calendarCount}件`:calendarLabels[data.calendar.status],'',
       calendarPanel(data.calendar,events),['failed','partial'].includes(data.calendar.status))}
-    ${foldPanel('inbox-panel','受信箱',`候補 ${data.candidates.length}件${syncTrouble?' ・ 取込を確認':''}`,btn('page','開く','inbox','plain'),
+    ${blank?'':foldPanel('inbox-panel','受信箱',`候補 ${data.candidates.length}件${syncTrouble?' ・ 取込を確認':''}`,btn('page','開く','inbox','plain'),
       `<p>新しい候補 ${data.candidates.length}件</p>${syncStatus()}`,syncTrouble)}
     </div></div>`;
 }
@@ -840,9 +838,14 @@ async function closure(date) {
   const q=view.questions[0];
   if(q) {
     const t=view.open.find(item=>item.id===q.target_id);
-    if(t) return taskDialog(t,q.kind==='waiting_task'?q.options[0].args.expected_links:null,date);
-    if(q.kind==='commitment_check') return promiseDialog(promise(q.target_id));
-    if(q.kind==='commitment_update') return updateDialog(q);
+    const shown=t?[taskDialog(t,q.kind==='waiting_task'?q.options[0].args.expected_links:null,date)]:
+      q.kind==='commitment_check'?[await promiseDialog(promise(q.target_id))]:
+      q.kind==='commitment_update'?[updateDialog(q)]:null;
+    if(shown) {
+      // One question shows at a time, so the dialog says how many are left before the day can close.
+      $('fields').insertAdjacentHTML('afterbegin',`<p class="closing-step">${date===data.date?'終業前の確認':e(shortDay(date))+' の確認'} ・ 残り ${view.questions.length}件</p>`);
+      return;
+    }
   }
   if(view.closed) { $('editor').close(); await refresh(); notify('すでに終了しています'); return; }
   dialog(date===data.date?'今日の記録を確定':'この日の記録を確定',

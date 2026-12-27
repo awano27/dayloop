@@ -13,6 +13,8 @@
 :root {
   --ink:#173932; --green:#136650; --muted:#63736d; --line:#dfe6df;
   --pale:#e2f1e8; --orange:#ad4b18; --cream:#fff2e3; --red:#a63425; --bg:#f6f7f3;
+  --surface:#fff; --pale-soft:#f1f9f3; --edge:#8ba598; --on-accent:#fff; --track:#ebefe9;
+  --cream-line:#f5d7bd; --warn-ink:#934114; --busy:#cdd8d1; --past:#17393214;
   font:15px/1.65 "Yu Gothic UI","Meiryo",system-ui,sans-serif; color:var(--ink);
   background:var(--bg); font-variant-numeric:tabular-nums
 }

@@ -220,7 +220,11 @@ def main():
                 expect(tab.locator("#body")).to_contain_text("返答あり")
                 click("nav [data-id=today]")
                 expect(tab.locator(".progress")).to_contain_text("1 / 4")
-                click("[data-do=replan]")
+                # A narrow window folds the time panel until something needs attention.
+                fold = tab.locator("#progress-panel .fold-toggle")
+                if fold.is_visible() and fold.get_attribute("aria-expanded") == "false":
+                    fold.click()
+                click("#progress-panel [data-do=replan]")
                 expect(tab.locator("#fields")).to_contain_text("空き")
                 button("見積を追加")
                 tab.locator("[name=minutes]").fill("25")
