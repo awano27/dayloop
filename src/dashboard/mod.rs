@@ -17,6 +17,7 @@ fn snapshot(store: &Store) -> Result<Value> {
             .map(engine::candidate_json)
             .collect::<Vec<_>>());
         view["backlog"] = json!(store.backlog()?);
+        view["has_tasks"] = json!(store.has_tasks()?);
         view["revision"] = json!(store.plan_revision(&date)?);
         view["portfolio"] = crate::work::portfolio(store)?;
         view["calendar"] = crate::work::calendar::view(store, &date)?;

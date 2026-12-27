@@ -16,8 +16,8 @@ function paletteCommands() {
     add('操作','preview-day','仮計画を見る',()=>act('preview-day'));
     if(data.brief.plan_changed) add('操作','plan','変更後の計画を確認',()=>act('plan',data.date));
     else if(!data.day?.plan_confirmed_at) add('操作','plan','計画を確定',()=>act('plan',data.date));
-    add('操作','closure','終業前の確認',()=>act('closure',data.date));
   }
+  if(closable()) add('操作','closure','終業前の確認',()=>act('closure',data.date));
   add('操作','replan','時間配分を見直す',()=>act('replan'));
   add('操作','calendar','勤務枠と予定を確認',()=>act('calendar',data.date));
   add('操作','refresh','最新の状態に更新',()=>act('refresh'));

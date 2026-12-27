@@ -1,6 +1,7 @@
 """Exercise the day rail, the time strip, the quiet first screen and the demo guide. Local synthetic data only."""
 import argparse
 import tempfile
+from datetime import date, timedelta
 from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
@@ -73,6 +74,27 @@ def rail_follows_the_day(ledger, browser, shots):
         fits(tab, "flow-closed", shots)
 
 
+def afternoon_rail(ledger, browser, shots):
+    # The demo clock stands at 15:00, so these steps do not depend on when the test runs.
+    with ledger.screen(browser, "demo") as tab:
+        assert tab.evaluate("data.brief.period") == "daytime"
+        assert current(tab) == "plan"
+        click(tab, "#body [data-do=plan]")
+        submit(tab)
+        assert current(tab) == "work"
+        expect(tab.locator(".rail [aria-current]")).to_have_count(1)
+
+
+def empty_day_keeps_a_current_step(ledger, browser, shots):
+    with ledger.screen(browser) as tab:
+        begin(tab)
+        click(tab, "#body [data-do=plan]")
+        submit(tab)
+        expect(step(tab, "plan")).to_have_attribute("data-state", "done")
+        expect(tab.locator(".rail [aria-current]")).to_have_count(1)
+        assert current(tab) == ("close" if tab.evaluate("data.brief.period") == "evening" else "work")
+
+
 def closing_counts_down(ledger, browser, shots):
     for title in ("週次報告を作成する", "経費を精算する"):
         ledger.cli("add", title, "--estimate", "20")
@@ -80,6 +102,9 @@ def closing_counts_down(ledger, browser, shots):
         begin(tab)
         click(tab, "#body [data-do=closure]")
         expect(tab.locator("#fields .closing-step")).to_have_text("終業前の確認 ・ 残り 2件")
+        for _ in range(2):  # the reply draft calls this hook to draw the question again
+            tab.evaluate("document.getElementById('task-action').reopen()")
+            expect(tab.locator("#fields .closing-step")).to_have_text("終業前の確認 ・ 残り 2件")
         tab.locator("#task-action").select_option("set_not_done")
         fill(tab, reason="資料が届かなかった")
         click(tab, "#submit")
@@ -126,6 +151,24 @@ def time_strip(ledger, browser, shots):
         assert not errors, errors
 
 
+def strip_clips_other_days(ledger, browser, shots):
+    with ledger.screen(browser, "demo") as tab:
+        drawn = tab.evaluate("""() => {
+          const day = new Date(data.date + 'T00:00'), at = hours => new Date(day.getTime() + hours * 3600000).toISOString();
+          data.events = [{start: at(-2), end: at(26), subject: '終日研修'}];
+          data.capacity.deadlines = [{deadline: at(19), recipient: 'B社', artifact: '見積書'}, {deadline: at(41), recipient: 'C社', artifact: '報告'}];
+          const box = document.createElement('div');
+          box.innerHTML = dayTimeline();
+          const training = [...box.querySelectorAll('.seg.meeting')].find(seg => seg.title.includes('終日研修'));
+          const due = [...box.querySelectorAll('.timeline .due')];
+          return {span: [training.dataset.from, training.dataset.to], due: due.map(d => [d.dataset.at, d.title]),
+            label: box.querySelector('.timeline').getAttribute('aria-label')};
+        }""")
+        assert drawn["span"] == ["540", "1080"], drawn
+        assert drawn["due"] == [["1080", "19:00　提出期限　B社 / 見積書"]], drawn
+        assert "09:00〜18:00 予定 終日研修" in drawn["label"] and "19:00 提出期限 B社 / 見積書" in drawn["label"], drawn
+
+
 def day_off_has_no_strip(ledger, browser, shots):
     ledger.cli("add", "経費を精算する", "--estimate", "20")
     with ledger.screen(browser) as tab:
@@ -158,6 +201,15 @@ def blank_ledger_is_quiet(ledger, browser, shots):
         expect(tab.locator("#body")).to_contain_text("提出の約束")
 
 
+def planned_ahead_is_not_blank(ledger, browser, shots):
+    ledger.cli("add", "来週の準備", "--date", (date.today() + timedelta(days=1)).isoformat())
+    with ledger.screen(browser) as tab:
+        begin(tab)
+        expect(tab.locator(".first-entry")).to_be_visible()
+        expect(tab.locator("#wait-panel, #inbox-panel")).to_have_count(2)
+        expect(tab.locator("#body h2").filter(has_text="今日のタスク")).to_have_count(1)
+
+
 def waiting_alone_shows_its_panel(ledger, browser, shots):
     ledger.cli("wait", "構成図", "--who", "佐藤さん", "--check", "明日15時")
     with ledger.screen(browser) as tab:
@@ -180,7 +232,8 @@ def demo_guide_ticks(ledger, browser, shots):
         expect(guide.locator("li.done")).to_contain_text("急な依頼")
 
 
-CASES = [rail_follows_the_day, closing_counts_down, time_strip, day_off_has_no_strip, blank_ledger_is_quiet,
+CASES = [rail_follows_the_day, afternoon_rail, empty_day_keeps_a_current_step, closing_counts_down, time_strip,
+         strip_clips_other_days, day_off_has_no_strip, blank_ledger_is_quiet, planned_ahead_is_not_blank,
          waiting_alone_shows_its_panel, demo_guide_ticks]
 
 if __name__ == "__main__":

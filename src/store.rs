@@ -453,6 +453,10 @@ impl Store {
         )
     }
 
+    pub fn has_tasks(&self) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM tasks)", [], |r| r.get(0))?)
+    }
+
     pub fn backlog(&self) -> Result<Vec<Task>> {
         self.query_tasks(
             &format!("SELECT {TASK_COLS} FROM tasks WHERE state='backlog' ORDER BY due IS NULL, due, created_at"),

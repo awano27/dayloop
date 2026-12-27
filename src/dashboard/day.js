@@ -4,12 +4,14 @@
 function dayPhase() {
   if(closed()) return 'closed';
   if(data.brief.period==='evening') return 'close';
-  const open=data.tasks.some(isOpen);
-  if(!data.tasks.length||open&&(!data.day?.plan_confirmed_at||data.brief.plan_changed)) return 'plan';
-  return open?'work':'close';
+  const pending=data.tasks.some(isOpen)||!data.tasks.length;
+  if(pending&&(!data.day?.plan_confirmed_at||data.brief.plan_changed)) return 'plan';
+  return pending?'work':'close';
 }
+// A closed day can be confirmed again while a promise still waits for an answer.
+const closable = () => !closed()||due().length+updates().length>0;
 const clockTime = iso => localInput(new Date(iso)).slice(11,16);
-function dayRail(checks) {
+function dayRail() {
   const ts=data.tasks, done=ts.filter(t=>t.state==='done').length, open=ts.filter(isOpen).length;
   const now=dayPhase(), day=data.day||{}, changed=data.brief.plan_changed;
   const confirmed=day.plan_confirmed_at&&!changed;
@@ -26,7 +28,7 @@ function dayRail(checks) {
     {id:'close',when:'夕',title:'終える',done:closed(),
       note:e(closed()?`日誌を保存 ${clockTime(day.closed_at)}`:open?`未確定 ${open}件`:
         ts.length?'日誌を保存できます':'日誌を保存します'),
-      actions:closed()&&!checks?'':btn('closure','終業前の確認',data.date,lead('close'))},
+      actions:closable()?btn('closure','終業前の確認',data.date,lead('close')):''},
   ];
   return `<ol class="rail" aria-label="1日の流れ">${phases.map((p,i)=>{
     const state=p.done?'done':p.id===now?'now':'todo';
@@ -51,14 +53,13 @@ function demoGuide() {
 }
 
 const minutesOf = hhmm => Number(hhmm.slice(0,2))*60+Number(hhmm.slice(3,5));
-// An ISO stamp as minutes into the shown day, or null when it falls on another day.
+// An ISO stamp as minutes from the start of the shown day. Other days fall outside 0 to 1440.
 function minutesToday(stamp) {
   const d=new Date(stamp);
-  if(Number.isNaN(d.getTime())) return null;
-  const local=localInput(d);
-  return local.slice(0,10)===data.date?minutesOf(local.slice(11,16)):null;
+  return Number.isNaN(d.getTime())?null:Math.round((d-new Date(data.date+'T00:00'))/60000);
 }
-const timeBrief = cap => cap.calendar_status==='off'?'休業日':`空き ${Math.max(0,cap.free_min-cap.reserved_min)}分`;
+const timeBrief = cap => cap.calendar_status==='off'?'休業日':
+  `${knownCalendar(cap.calendar_status)&&!cap.invalid_events?'空き':'参考'} ${Math.max(0,cap.free_min-cap.reserved_min)}分`;
 function dayTimeline() {
   const cal=data.calendar, cap=data.capacity;
   if(cal.off||cap.calendar_status==='off') return '';
@@ -76,7 +77,7 @@ function dayTimeline() {
   const clock=m=>`${String(Math.floor(m/60)).padStart(2,'0')}:${String(m%60).padStart(2,'0')}`;
   const at=minutesToday(planningNow()), nowShown=!closed()&&at!=null&&at>=from&&at<=to;
   const dues=cap.deadlines.map(d=>({at:minutesToday(d.deadline),label:`${d.recipient} / ${d.artifact}`}))
-    .filter(d=>d.at!=null&&d.at>=from&&d.at<=to);
+    .filter(d=>d.at!=null&&d.at>=0&&d.at<1440).map(d=>({...d,pin:Math.min(Math.max(d.at,from),to)}));
   const step=to-from>600?120:60;
   const ticks=[];
   for(let m=Math.ceil(from/step)*step;m<=to;m+=step) ticks.push(m);
@@ -89,7 +90,7 @@ function dayTimeline() {
       ${nowShown&&at>from?`<span class="seg past" data-from="${from}" data-to="${at}"></span>`:''}
       ${spans.map(s=>`<span class="seg ${s.kind}" data-from="${s.from}" data-to="${s.to}" title="${e(`${clock(s.from)}〜${clock(s.to)}　${s.label}（${kinds[s.kind]}）`)}"><b>${e(s.label)}</b></span>`).join('')}
     </div>
-    ${dues.map(d=>`<span class="due" data-at="${d.at}" title="${e(`${clock(d.at)}　提出期限　${d.label}`)}"></span>`).join('')}
+    ${dues.map(d=>`<span class="due" data-at="${d.pin}" title="${e(`${clock(d.at)}　提出期限　${d.label}`)}"></span>`).join('')}
     ${nowShown?`<span class="now" data-at="${at}"><i>${clock(at)}</i></span>`:''}
     ${ticks.map(m=>`<span class="tick" data-at="${m}">${m/60}</span>`).join('')}
   </div>

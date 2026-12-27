@@ -410,8 +410,8 @@ function todayPage() {
   const calendarCount=data.events.length+data.calendar.busy.length;
   const first=!closed()&&!ts.length&&!data.brief.decision&&!data.submission_checks.length&&data.capacity.calendar_status!=='off';
   // Nothing has ever been registered, so panels that could only show zero stay away.
-  const blank=first&&!data.commitments.length&&!data.backlog.length&&!data.candidates.length&&
-    !data.portfolio.deliveries.length&&!data.source_sync.length&&!data.brief.previous.length;
+  const blank=first&&!data.has_tasks&&!data.commitments.length&&!data.candidates.length&&
+    !data.portfolio.deliveries.length&&!data.source_sync.length;
   const lead=closed()&&data.submission_checks.length?'':first?todayEntry(true):leadingDecision();
   const current=data.next_task, clockAbove=current?.state==='in_progress'&&lead.includes(clockButton(current))?current.id:null;
   const checks=due().length+updates().length;
@@ -441,7 +441,7 @@ function todayPage() {
       ${doneTasks(finished)}
     </section>${deliveryPanel()}`}</div>
     <div class="column">
-    ${dayRail(checks)}
+    ${dayRail()}
     ${data.demo?demoGuide():!data.initialized?`<div class="alert spread">外部連携はオフです。このまま手入力で使えます。${btn('page','利用方法を選ぶ','settings','plain')}</div>`:''}
     ${foldPanel('progress-panel','今日の時間',timeBrief(cap)+(tight?' ・ 要調整':''),'',dayTimeline()+capacityPanel(cap),tight)}
     ${blank?'':foldPanel('wait-panel','相手待ち',(onRows.size?waits.length?`ほか ${waits.length}件`:'ほかになし':`${waits.length}件`)+(lateWaits?` ・ 確認時刻 ${lateWaits}件`:''),btn('page','一覧','wait','plain'),`
@@ -843,7 +843,14 @@ async function closure(date) {
       q.kind==='commitment_update'?[updateDialog(q)]:null;
     if(shown) {
       // One question shows at a time, so the dialog says how many are left before the day can close.
-      $('fields').insertAdjacentHTML('afterbegin',`<p class="closing-step">${date===data.date?'終業前の確認':e(shortDay(date))+' の確認'} ・ 残り ${view.questions.length}件</p>`);
+      const left=`<p class="closing-step">${date===data.date?'終業前の確認':e(shortDay(date))+' の確認'} ・ 残り ${view.questions.length}件</p>`;
+      const mark=()=>{
+        $('fields').insertAdjacentHTML('afterbegin',left);
+        // Coming back from a reply draft draws the question again.
+        const action=$('task-action'), again=action?.reopen;
+        if(again) action.reopen=()=>{ again(); mark(); };
+      };
+      mark();
       return;
     }
   }

@@ -35,7 +35,7 @@ AUDIT = """limit => {
     }
     return {colour: over(colour, canvas), painted};
   };
-  const scope = document.querySelector('#editor[open]') || document.body;
+  const scope = document.querySelector('dialog[open]') || document.body;
   const found = [];
   const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
   for (let text = walker.nextNode(); text; text = walker.nextNode()) {
@@ -53,7 +53,7 @@ AUDIT = """limit => {
     if (ratio < limit) found.push(`${ratio.toFixed(2)} <${el.tagName.toLowerCase()} class="${el.className}"> ${text.data.trim().slice(0, 24)}`);
   }
   return {found: [...new Set(found)], canvas: light(canvas),
-    panels: [...document.querySelectorAll('#body section, #body .stat, .rail, #editor[open]')].map(s => light(parse(getComputedStyle(s).backgroundColor)))};
+    panels: [...document.querySelectorAll('#body section, #body .stat, .rail, dialog[open]')].map(s => light(parse(getComputedStyle(s).backgroundColor)))};
 }"""
 
 
@@ -108,7 +108,23 @@ def narrow_menu(ledger, browser, shots):
         tab.emulate_media(color_scheme="light")
 
 
-CASES = [every_page, dialogs, narrow_menu]
+def palette(ledger, browser, shots):
+    with ledger.screen(browser, "demo") as tab:
+        tab.keyboard.press("Control+k")
+        expect(tab.locator("#palette")).to_be_visible()
+        for scheme in ("light", "dark"):
+            audit(tab, scheme, "palette", shots)
+        tab.keyboard.press("Escape")
+        expect(tab.locator("#palette")).to_be_hidden()
+        tab.evaluate("document.activeElement.blur()")
+        tab.keyboard.press("?")
+        expect(tab.locator("#editor")).to_be_visible()
+        for scheme in ("light", "dark"):
+            audit(tab, scheme, "keys", shots)
+        tab.emulate_media(color_scheme="light")
+
+
+CASES = [every_page, dialogs, narrow_menu, palette]
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
