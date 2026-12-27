@@ -1,6 +1,6 @@
 #jobs { grid-template-columns:minmax(0,1fr) }
 .job-card { scroll-margin-top:18px }
-.job-card:focus-visible { outline:3px solid #ed934a; outline-offset:3px }
+.job-card:focus-visible { outline:3px solid var(--focus-ring); outline-offset:3px }
 .job-card .title { flex:1 1 200px; min-width:0 }
 .job-card h3 { font-size:18px }
 .job-card:is([data-state=received],[data-state=review]) { border-left:4px solid var(--green) }
@@ -22,7 +22,7 @@
 .job-feedback strong { color:var(--orange) }
 .job-text { white-space:pre-wrap; overflow-wrap:anywhere; unicode-bidi:plaintext }
 .job-output { max-height:42dvh; padding:3px 0; overflow:auto }
-.job-output:focus-visible { outline:3px solid #ed934a; outline-offset:3px }
+.job-output:focus-visible { outline:3px solid var(--focus-ring); outline-offset:3px }
 .job-history { border-top:1px solid var(--line); padding-top:12px; font-size:14px }
 .job-history>small,#jobs-reload small { display:block }
 .job-history ol { margin:12px 0; padding:0; list-style:none }

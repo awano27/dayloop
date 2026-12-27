@@ -451,7 +451,7 @@ def narrow_panels_fold(ledger, browser, shots):
         text = row(tab, "見積書を確認する").locator(".title").bounding_box()
         assert text["width"] > 270, text
         fits(tab, "today-folded", shots)
-        for name, brief in (("progress", "2 / 4"), ("wait", "ほかになし"), ("calendar", "予定 1件"), ("inbox", "候補 1件")):
+        for name, brief in (("progress", "空き 105分"), ("wait", "ほかになし"), ("calendar", "予定 1件"), ("inbox", "候補 1件")):
             panel = tab.locator(f"#{name}-panel")
             toggle = panel.locator(".fold-toggle")
             expect(toggle).to_contain_text(brief)

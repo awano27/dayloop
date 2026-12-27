@@ -12,9 +12,9 @@
 #report-view #report-draft { display:block; line-height:1.65; min-height:190px; max-height:65vh }
 #report-status { color:var(--green); font-size:14px }
 #report-status.danger { color:var(--red) }
-#report-changes:not(:empty) { border:1px solid #bfdbce; border-radius:12px; background:#f4faf6; padding:14px; margin:12px 0; overflow-wrap:anywhere }
+#report-changes:not(:empty) { border:1px solid var(--field-line); border-radius:12px; background:var(--pale-soft); padding:14px; margin:12px 0; overflow-wrap:anywhere }
 #report-changes h3 { margin:0 }
-.report-change { margin-top:10px; padding-top:10px; border-top:1px solid #cfdfd6; font-size:14px }
+.report-change { margin-top:10px; padding-top:10px; border-top:1px solid var(--line); font-size:14px }
 .report-change p { margin:5px 0 }
 .report-change p b { margin-right:6px }
 .report-change .row { margin-top:10px }

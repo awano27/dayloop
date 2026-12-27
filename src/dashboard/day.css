@@ -27,7 +27,8 @@
 .seg.buffer { background:var(--pale); color:var(--green) }
 .seg.meeting { background:var(--busy); color:var(--ink) }
 .seg.past { background:var(--past); box-shadow:none }
-.timeline .now { position:absolute; top:15px; bottom:18px; width:2px; margin-left:-1px; background:var(--orange); border-radius:1px }
+.timeline .now { position:absolute; top:15px; bottom:18px; width:2px; margin-left:-1px }
+.timeline .now::after { content:""; position:absolute; inset:0; background:var(--orange); border-radius:1px }
 .timeline .now i { position:absolute; bottom:100%; left:50%; transform:translateX(-50%); font-style:normal; font-weight:700; font-size:11px; line-height:1.3; white-space:nowrap; color:var(--orange) }
 .timeline .due { position:absolute; top:15px; bottom:18px; border-left:2px dashed var(--red); margin-left:-1px }
 .timeline .tick { position:absolute; bottom:0; transform:translateX(-50%); font-size:11px; white-space:nowrap; line-height:1.4; color:var(--muted) }
