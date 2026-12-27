@@ -162,16 +162,11 @@ $taskId = Read-Host "仕事 ID"
 ```powershell
 cargo build --locked --offline
 cargo test --locked --offline
-python -B scripts/dashboard_smoke.py
-python -B scripts/work_smoke.py
-python -B scripts/worker_demo.py
+python -B scripts/run_smokes.py
 node --test scripts/ux_report_changes.test.cjs
-python -B scripts/ux_today_smoke.py
-python -B scripts/ux_flow_smoke.py
-python -B scripts/ux_keys_smoke.py
-python -B scripts/ux_theme_smoke.py
-python -B scripts/ux_day_smoke.py --exe .\target\debug\dayloop.exe
 ```
+
+`run_smokes.py` は Python のスモーク試験をすべて順に実行し、試験ごとに合否と所要時間を表示します。全体で 10 分ほどかかります。各試験の出力は `target\smoke-logs` に残ります。試験は実行中に日付が変わらない前提で書かれているため、日付が変わる前の 5 分間は次の試験を始めず、日付が変わるのを待ちます。一部だけ実行するには `python -B scripts/run_smokes.py ux_today_smoke` のように名前を渡します。Playwright は `python -m pip install -r scripts/requirements.txt`、Chromium は `python -m playwright install chromium` で入ります。GitHub Actions では `dashboard` ジョブが同じ試験を Windows 上で実行します。
 
 [2.1の操作比較と検証記録](docs/dayloop-2.1-validation.md) に、変更前後の操作回数、テスト手順、未確認の範囲をまとめています。[2.0時点の設計と検証記録](docs/dayloop-2-validation.md) も残しています。
 

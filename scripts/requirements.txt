@@ -1,0 +1,2 @@
+# The browser smokes. The pin also fixes the Chromium build that renders the pages.
+playwright==1.57.0
