@@ -116,6 +116,7 @@ def repeated_click_and_keyboard(ledger, browser, shots):
         click(tab, "#status [data-do=reopen]")
         row(tab, TASKS[2]).locator("[data-do=start]").dblclick(delay=20)
         tab.wait_for_timeout(300)
+        ready(tab)
         assert tab.evaluate("data.timing.running?.title") == TASKS[2]
 
 
