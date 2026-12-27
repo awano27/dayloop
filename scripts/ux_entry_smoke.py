@@ -281,7 +281,7 @@ def keyboard(ledger, browser, shots, before):
         expect(tab.locator("#editor")).to_be_hidden()
         saved, = tasks(ledger)
         assert saved["state"] == "planned"
-        tab.wait_for_function("document.activeElement !== document.body")
+        tab.wait_for_function("() => document.activeElement !== document.body")
         m = totals(tab)
         m["focus_after_registration"] = tab.evaluate(
             "document.activeElement.innerText.trim().slice(0,100)")

@@ -13,6 +13,18 @@ from pathlib import Path
 from playwright.sync_api import expect, sync_playwright
 from worker_demo import worker_call
 
+def poll_functions_only(tab):
+    # Playwright evaluates a bare expression again on every poll, and the page's CSP blocks that.
+    # Such a wait passes only while its condition already holds. A function is evaluated once.
+    polled = tab.wait_for_function
+
+    def wait_for_function(expression, **options):
+        assert tab.evaluate(f"typeof ({expression}) === 'function'"), f"pass a function, such as '() => {expression}'"
+        return polled(expression, **options)
+
+    tab.wait_for_function = wait_for_function
+
+
 class Ledger:
     def __init__(self, root, exe):
         self.root = Path(root)
@@ -44,6 +56,7 @@ class Ledger:
                                    stdout=subprocess.PIPE, encoding="utf-8")
         tab = browser.new_page(locale="ja-JP", viewport={"width": width, "height": 880})
         tab.set_default_timeout(6000)
+        poll_functions_only(tab)
         errors, blocked = [], []
         try:
             address = process.stdout.readline().strip()

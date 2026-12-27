@@ -288,7 +288,7 @@ def typing_continues_while_saving(ledger, browser, shots):
         tab.wait_for_timeout(500)
         assert tab.evaluate("!window.done&&window.field.isConnected")
         ime.send("Input.insertText", {"text": "資料"})
-        tab.wait_for_function("window.done")
+        tab.wait_for_function("() => window.done")
         expect(line).to_have_value("資料")
         expect(line).to_be_focused()
 
