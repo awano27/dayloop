@@ -185,14 +185,33 @@ fn option(
         "can_move":valid_due&&(!limit||due.is_some()),"warnings":warnings,
         "due":job.due,"due_late":job.due.as_deref().is_some_and(|d|d<date),
         "shortage_min":plan.shortage_min});
+    // Minute counts move with the clock. A person who confirms a minute later decides on the same
+    // facts, so the revision covers which warnings stand, not their minutes.
+    let mut seen = view.clone();
+    seen["available_min"] = Value::Null;
+    seen["shortage_min"] = json!(plan.shortage_min > 0);
+    seen["warnings"] = warnings.iter().map(|w| without_minutes(w)).collect();
     view["revision"] = json!(fingerprint(&json!([
         t.id,
         store.plan_revision(date)?,
-        view,
+        seen,
         due,
         now.date().to_string()
     ])));
     Ok(view)
+}
+
+fn without_minutes(warning: &str) -> String {
+    let mut out = String::with_capacity(warning.len());
+    for c in warning.chars() {
+        if c == '分' {
+            while out.ends_with(|d: char| d.is_ascii_digit()) {
+                out.pop();
+            }
+        }
+        out.push(c);
+    }
+    out
 }
 
 pub(super) fn preview(store: &Store, v: &Value) -> Result<Value> {
@@ -241,4 +260,88 @@ pub(super) fn apply(store: &Store, v: &Value) -> Result<Value> {
     );
     let child = store.carry_over(&t.id, text(v, "reason")?, date, due)?;
     Ok(json!({"from":t.plan_date,"task":child}))
+}
+
+#[cfg(test)]
+mod minutes {
+    use super::*;
+
+    const DAY: &str = "2099-01-05";
+
+    fn today(store: &Store, id: &str, time: &str) -> Result<Value> {
+        let now = NaiveDateTime::parse_from_str(&format!("{DAY} {time}"), "%Y-%m-%d %H:%M")?;
+        Ok(preview_at(store, &json!({"id":id}), now)?["today"].take())
+    }
+
+    fn fixture(requested_at: Option<&str>, run: impl FnOnce(&Store, &str) -> Result<()>) -> Result<()> {
+        struct Home(std::path::PathBuf, Option<std::ffi::OsString>);
+        impl Drop for Home {
+            fn drop(&mut self) {
+                if let Some(value) = &self.1 {
+                    std::env::set_var("DAYLOOP_HOME", value);
+                } else {
+                    std::env::remove_var("DAYLOOP_HOME");
+                }
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _lock = crate::paths::TEST_HOME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let path = std::env::temp_dir().join(format!("dayloop-carry-{}", uid()));
+        std::fs::create_dir(&path)?;
+        let home = Home(path, std::env::var_os("DAYLOOP_HOME"));
+        std::env::set_var("DAYLOOP_HOME", &home.0);
+        let store = Store::open()?;
+        dispatch(
+            &store,
+            "work_day",
+            &json!({"date":DAY,"expected_revision":0,"start":"09:00","end":"18:00",
+                "off":false,"busy":[],"op_id":"hours","confirmed":true}),
+        )?;
+        let mut entry = json!({"title":"見積条件を確認する","date":"2099-01-02","estimate_min":25,
+            "op_id":"entry","confirmed":true});
+        if let Some(at) = requested_at {
+            entry["requested_at"] = json!(at);
+        }
+        let saved = dispatch(&store, "work_entry", &entry)?;
+        run(&store, text(&saved["task"], "id")?)
+    }
+
+    #[test]
+    fn a_minute_later_the_same_facts_keep_their_revision() -> Result<()> {
+        fixture(None, |store, id| {
+            let (first, later) = (today(store, id, "10:00")?, today(store, id, "10:01")?);
+            assert_eq!(first["available_min"], 480, "{first}");
+            assert_eq!(later["available_min"], 479, "{later}");
+            assert_eq!(first["warnings"], later["warnings"]);
+            assert_eq!(first["revision"], later["revision"]);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn running_short_changes_the_revision_and_a_growing_shortage_does_not() -> Result<()> {
+        fixture(None, |store, id| {
+            let (fits, short, shorter) =
+                (today(store, id, "17:30")?, today(store, id, "17:40")?, today(store, id, "17:41")?);
+            assert!(!fits["warnings"].to_string().contains("不足"), "{fits}");
+            assert!(short["warnings"].to_string().contains("空き時間が5分不足します。"), "{short}");
+            assert!(shorter["warnings"].to_string().contains("空き時間が6分不足します。"), "{shorter}");
+            assert_ne!(fits["revision"], short["revision"]);
+            assert_eq!(short["revision"], shorter["revision"]);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_reply_that_runs_a_minute_later_keeps_the_revision() -> Result<()> {
+        fixture(Some("2099-01-05T10:00"), |store, id| {
+            let (first, later) = (today(store, id, "10:30")?, today(store, id, "10:31")?);
+            assert!(first["warnings"].to_string().contains("55分超過の見込み"), "{first}");
+            assert!(later["warnings"].to_string().contains("56分超過の見込み"), "{later}");
+            assert_eq!(first["revision"], later["revision"]);
+            Ok(())
+        })
+    }
 }
