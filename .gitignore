@@ -5,3 +5,4 @@
 *.db-shm
 # smoke test scratch data
 /scripts/dl-home/
+__pycache__/
