@@ -52,6 +52,11 @@ jobs:
       - name: dashboard smokes
         # A step that runs out of time fails, so the logs below are still uploaded. A job that runs out is cancelled.
         timeout-minutes: 30
+        env:
+          # The smokes keep their ledgers in the temp folder, and the browser its profile. On the runner's
+          # system drive a small write took up to 1.9 s to reach the disk, and commands ran out of time.
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: python -B scripts/run_smokes.py --jobs 3 --exe target/release/dayloop.exe
       - name: report unit test
         # Runs after a failed smoke too, so one run reports both.
