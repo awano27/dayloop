@@ -75,7 +75,11 @@ class Ledger:
             tab.goto(address, wait_until="networkidle")
             expect(tab.locator("nav [aria-current]")).to_have_count(1)
             assert "#" not in tab.url
-            yield tab
+            try:
+                yield tab
+            except BaseException:
+                describe(tab)
+                raise
             assert not errors and not blocked, (errors, blocked)
             for _ in range(8):
                 if not tab.locator("#editor").is_visible():
@@ -92,6 +96,16 @@ class Ledger:
             if process.poll() is None:
                 process.terminate()
                 process.wait(timeout=5)
+
+
+def describe(tab):
+    # A failed expectation names one element. The log also needs what the page showed around it.
+    try:
+        print("page at failure:", tab.evaluate("""() => ({page, status: $('status').hidden ? '' : $('status').innerText,
+            dialog: $('editor').open ? [$('dialog-title').innerText, $('warning').innerText] : null,
+            focus: document.activeElement?.cloneNode(false).outerHTML, body: $('body').innerText.slice(0, 800)})"""))
+    except Exception as error:
+        print("page at failure: not readable.", error)
 
 
 def ready(tab):
