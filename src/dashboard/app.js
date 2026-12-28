@@ -88,6 +88,9 @@ $('editor').addEventListener('close',()=>{
     target.scrollIntoView({block:'nearest'});
     return;
   }
+  // This event comes a frame late. Focus that has already gone somewhere else stays there.
+  const now=document.activeElement;
+  if(now!==document.body&&!$('editor').contains(now)) return;
   const controls=[...document.querySelectorAll('button[data-do]')].filter(b=>!b.closest('dialog'));
   // The time strip repeats actions that rows and panels also offer, so the same data set wins over the same action.
   const keys=Object.keys(opener||{});

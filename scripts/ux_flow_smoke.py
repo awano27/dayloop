@@ -5,7 +5,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
-from work_smoke import Ledger, click, fill, fits, page, ready, submit
+from work_smoke import Ledger, click, fill, fits, late_close, page, ready, submit
 
 
 def begin(tab):
@@ -171,6 +171,15 @@ def strip_opens_what_it_shows(ledger, browser, shots):
         expect(tab.locator("#dialog-title")).to_have_text("勤務枠と予定を確認")
         tab.keyboard.press("Escape")
         expect(tab.locator("#editor")).to_be_hidden()
+        expect(panel).to_be_focused()
+
+        # The close event can arrive after the person has moved on. Focus stays where they went.
+        with late_close(tab):
+            strip.locator(".due").click()
+            expect(tab.locator("#dialog-title")).to_have_text("提出の約束を編集")
+            tab.keyboard.press("Escape")
+            expect(tab.locator("#editor")).to_be_hidden()
+            panel.focus()
         expect(panel).to_be_focused()
 
         tab.set_viewport_size({"width": 390, "height": 800})
