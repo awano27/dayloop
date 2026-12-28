@@ -140,6 +140,23 @@ def closing(tab):
     tab.wait_for_function("() => window.editorClosed")
 
 
+@contextmanager
+def late_close(tab):
+    # Chromium sends a dialog's close event with the next frame, and a busy machine draws that frame late.
+    # Inside this block the event waits, so a test can act before the page hears of the closing.
+    tab.evaluate("""() => {
+        window.lateClose = [];
+        window.holdClose = event => { event.stopImmediatePropagation(); lateClose.push(event.target); };
+        document.addEventListener('close', holdClose, true);
+    }""")
+    yield
+    tab.evaluate("""() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => {
+        document.removeEventListener('close', holdClose, true);
+        for (const dialog of lateClose) dialog.dispatchEvent(new Event('close'));
+        done();
+    })))""")
+
+
 def fill(tab, **values):
     for name, value in values.items():
         tab.locator(f"#fields [name={name}]").fill(str(value))
