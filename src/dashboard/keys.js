@@ -108,13 +108,15 @@ function runOption(at) {
   exclusive(command.run);
 }
 palette.addEventListener('close',()=>{
+  // This event comes a frame late. By then the palette may be open again, and the opener belongs to that opening.
+  if(palette.open) return;
   // The browser returns focus itself unless a refresh has replaced the element.
   const old=paletteOpener;
   paletteOpener=null;
   if(!old||old.isConnected||document.querySelector('dialog[open]')) return;
   const same=old.id?$(old.id):[...document.querySelectorAll('button[data-do]')]
     .find(b=>b.dataset.do===old.dataset.do&&b.dataset.id===old.dataset.id);
-  // This event comes a moment late, so a command may already have moved focus.
+  // A command may already have moved focus.
   const now=document.activeElement;
   if(now===document.body||palette.contains(now)) same?.focus({preventScroll:true});
 });
