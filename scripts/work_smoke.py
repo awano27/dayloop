@@ -140,8 +140,8 @@ def submit(tab):
 
 @contextmanager
 def closing(tab):
-    # The page hands focus back in the dialog's close event, a frame after the dialog hides.
-    # Focus that a test takes before that event is lost again.
+    # After a save the page moves focus to the result in the dialog's close event, a frame after the dialog hides.
+    # A test that goes on before that event has the focus it takes next moved away.
     tab.evaluate("""() => {
         window.editorClosed = false;
         document.getElementById('editor').addEventListener('close', () => { window.editorClosed = true; }, {once: true});
@@ -341,8 +341,7 @@ def impact(ledger, browser, shots):
         assert "別のレビュー依頼" in manual["brief"]["draft"]
         tab.keyboard.press("Escape")
         expect(tab.locator("#fields [name=title]")).to_have_value("別のレビュー依頼")
-        with closing(tab):
-            click(tab, "#fields [data-do=discard-entry]")
+        click(tab, "#fields [data-do=discard-entry]")
         expect(tab.locator("#editor")).not_to_be_visible()
         assert ledger.work("portfolio") == original
 

@@ -107,8 +107,7 @@ def repeated_click_and_keyboard(ledger, browser, shots):
             tab.keyboard.press("Enter")
             ready(tab)
         assert state(tab, TASKS[3]) == "in_progress"
-        with closing(tab):
-            tab.keyboard.press("Escape")
+        tab.keyboard.press("Escape")
         tab.locator(".focus [data-do=done]").focus()
         tab.keyboard.press("Enter")
         ready(tab)
