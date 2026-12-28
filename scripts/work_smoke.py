@@ -57,12 +57,14 @@ class Ledger:
         tab = browser.new_page(locale="ja-JP", viewport={"width": width, "height": 880})
         tab.set_default_timeout(6000)
         poll_functions_only(tab)
-        errors, blocked = [], []
+        errors, blocked, lost = [], [], []
         try:
             address = process.stdout.readline().strip()
             assert address.startswith("http://127.0.0.1:") and "#" in address
             local = address.split("#")[0]
             tab.on("pageerror", lambda err: errors.append(str(err)))
+            tab.on("requestfailed", lambda request: lost.append(f"{sent(request)} {request.failure}"))
+            tab.on("response", lambda reply: reply.ok or lost.append(f"{sent(reply.request)} {reply.status}"))
 
             def allow_local(route):
                 if route.request.url.startswith(local):
@@ -72,25 +74,25 @@ class Ledger:
                     route.abort()
 
             tab.route("**/*", allow_local)
-            tab.goto(address, wait_until="networkidle")
-            expect(tab.locator("nav [aria-current]")).to_have_count(1)
-            assert "#" not in tab.url
             try:
+                tab.goto(address, wait_until="networkidle")
+                expect(tab.locator("nav [aria-current]")).to_have_count(1)
+                assert "#" not in tab.url
                 yield tab
-            except BaseException:
-                describe(tab)
+                assert not errors and not blocked, (errors, blocked)
+                for _ in range(8):
+                    if not tab.locator("#editor").is_visible():
+                        break
+                    tab.keyboard.press("Escape")
+                expect(tab.locator("#editor")).to_be_hidden()
+                page(tab, "settings")
+                click(tab, "#body [data-do=quit]")
+                submit(tab)
+                assert process.wait(timeout=5) == 0
+                assert not (self.home / "ai-audit.jsonl").exists()
+            except BaseException as error:
+                describe(tab, error, errors, lost)
                 raise
-            assert not errors and not blocked, (errors, blocked)
-            for _ in range(8):
-                if not tab.locator("#editor").is_visible():
-                    break
-                tab.keyboard.press("Escape")
-            expect(tab.locator("#editor")).to_be_hidden()
-            page(tab, "settings")
-            click(tab, "#body [data-do=quit]")
-            submit(tab)
-            assert process.wait(timeout=5) == 0
-            assert not (self.home / "ai-audit.jsonl").exists()
         finally:
             tab.close()
             if process.poll() is None:
@@ -98,14 +100,22 @@ class Ledger:
                 process.wait(timeout=5)
 
 
-def describe(tab):
-    # A failed expectation names one element. The log also needs what the page showed around it.
+def sent(request):
+    return f"{datetime.now():%H:%M:%S} {request.method} /{request.url.rsplit('/', 1)[-1]} {(request.post_data or '')[:60]}".rstrip()
+
+
+def describe(tab, error, errors, lost):
+    # A failed expectation names one element. The log also needs which requests did not come back and
+    # what the page showed around it. The page comes last: a page that hangs would keep the rest back.
     try:
+        print("failed:", type(error).__name__, str(error).split("\n")[0])
+        for line in errors + lost[-12:]:
+            print("  ", line)
         print("page at failure:", tab.evaluate("""() => ({page, status: $('status').hidden ? '' : $('status').innerText,
             dialog: $('editor').open ? [$('dialog-title').innerText, $('warning').innerText] : null,
             focus: document.activeElement?.cloneNode(false).outerHTML, body: $('body').innerText.slice(0, 800)})"""))
-    except Exception as error:
-        print("page at failure: not readable.", error)
+    except Exception as unreadable:
+        print("page at failure: not readable.", unreadable)
 
 
 def ready(tab):
