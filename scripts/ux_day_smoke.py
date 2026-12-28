@@ -9,7 +9,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
-from work_smoke import Ledger, click, fill, fits, page, ready, submit
+from work_smoke import Ledger, chromium, click, fill, fits, page, ready, submit
 from ux_close_smoke import counts, setup, sql, visible_controls
 from ux_impact_smoke import comparison
 
@@ -177,7 +177,7 @@ def main():
         args.shots.mkdir(exist_ok=True, parents=True)
     results = {"exe_sha256": hashlib.sha256(exe.read_bytes()).hexdigest(), "days":[]}
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = chromium(p)
         try:
             for width in ([args.width] if args.width else [1280,390]):
                 with tempfile.TemporaryDirectory(prefix="dayloop-synthetic-day-") as root:

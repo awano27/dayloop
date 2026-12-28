@@ -16,7 +16,7 @@ from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
 
-from work_smoke import Ledger, click, page, ready, submit
+from work_smoke import Ledger, chromium, click, page, ready, submit
 
 
 EXTRA = "図表は明日の確認でよろしいでしょうか。"
@@ -228,7 +228,7 @@ def main():
     if opts.shots:
         opts.shots.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = chromium(p)
         try:
             for number, case in (("09",reply), ("10",report)):
                 if opts.case and opts.case != number:

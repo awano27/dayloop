@@ -5,7 +5,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
-from work_smoke import Ledger, click, fill, fits, late_close, page, ready, submit
+from work_smoke import Ledger, chromium, click, fill, fits, late_close, page, ready, submit
 
 
 def begin(tab):
@@ -289,7 +289,7 @@ if __name__ == "__main__":
     if args.shots:
         args.shots.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch()
+        browser = chromium(playwright)
         for case in CASES:
             if args.case and case.__name__ not in args.case:
                 continue

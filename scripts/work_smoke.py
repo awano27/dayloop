@@ -13,6 +13,21 @@ from pathlib import Path
 from playwright.sync_api import expect, sync_playwright
 from worker_demo import worker_call
 
+def chromium(playwright):
+    """Chromium as Playwright starts it, except that it takes its source ports from Windows in order.
+
+    By default it asks for a random port for every connection. Windows Server 2025, which the CI runner
+    has, refuses about one such connection in 15000, and the page then reports a request that never left
+    the browser. One run of the smokes makes about 2300 connections.
+    """
+    probe = playwright.chromium.launch()
+    line = probe.new_browser_cdp_session().send("Browser.getBrowserCommandLine")["arguments"]
+    probe.close()
+    # The last --disable-features on a command line replaces the earlier ones, so Playwright's own is repeated.
+    off = [a for a in line if a.startswith("--disable-features=")][-1]
+    return playwright.chromium.launch(args=[f"{off},TcpPortRandomizationWin"])
+
+
 def poll_functions_only(tab):
     # Playwright evaluates a bare expression again on every poll, and the page's CSP blocks that.
     # Such a wait passes only while its condition already holds. A function is evaluated once.
@@ -1062,7 +1077,7 @@ def main():
     if opts.shots:
         opts.shots.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = chromium(p)
         try:
             for test in CASES:
                 if not opts.case or test.__name__ in opts.case:

@@ -11,7 +11,7 @@ from pathlib import Path
 from playwright.sync_api import expect, sync_playwright
 
 from ux_entry_smoke import PHONE, measure, reader, tasks
-from work_smoke import Ledger, click, fill, fits, ready, submit
+from work_smoke import Ledger, chromium, click, fill, fits, ready, submit
 
 
 TODAY = date.today()
@@ -306,7 +306,7 @@ def main():
     print("sha256", hashlib.sha256(exe.read_bytes()).hexdigest())
     failed = []
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = chromium(p)
         try:
             for name in opts.case or CASES:
                 try:

@@ -18,7 +18,7 @@ from playwright.sync_api import expect, sync_playwright
 
 from ux_entry_smoke import PHONE, measure, reader
 from ux_impact_smoke import comparison
-from work_smoke import Ledger, click, fits, ready
+from work_smoke import Ledger, chromium, click, fits, ready
 
 
 CARDS = "#impact-result [data-choice]"
@@ -275,7 +275,7 @@ def main():
         opts.shots.mkdir(parents=True, exist_ok=True)
     results = {"sha256": hashlib.sha256(exe.read_bytes()).hexdigest()}
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = chromium(p)
         results["chromium"] = browser.version
         try:
             for case in opts.case or cases:

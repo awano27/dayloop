@@ -10,7 +10,7 @@ from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
 
-from work_smoke import Ledger, click, fits, ready
+from work_smoke import Ledger, chromium, click, fits, ready
 
 
 DESKTOP = (1280, 720)
@@ -403,7 +403,7 @@ def main():
     report = {"exe_sha256": hashlib.sha256(exe.read_bytes()).hexdigest(),
               "before": opts.before, "local_time": datetime.now().astimezone().isoformat()}
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = chromium(p)
         report["chromium"] = browser.version
         try:
             cases = [("04", registration, ())]

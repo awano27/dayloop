@@ -6,7 +6,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
-from work_smoke import Ledger, click, fill, fits, page, ready, submit
+from work_smoke import Ledger, chromium, click, fill, fits, page, ready, submit
 from ux_close_smoke import counts, setup
 
 
@@ -116,7 +116,7 @@ def main():
         args.shots.mkdir(exist_ok=True, parents=True)
     results = []
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = chromium(p)
         try:
             for demo in [True, False]:
                 with tempfile.TemporaryDirectory(prefix="dayloop-impact-") as root:

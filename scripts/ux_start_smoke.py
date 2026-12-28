@@ -10,7 +10,7 @@ from pathlib import Path
 from playwright.sync_api import Error, expect, sync_playwright
 
 from ux_entry_smoke import DESKTOP, PHONE, measure, reader, tasks
-from work_smoke import Ledger, click, fill, fits, ready, submit
+from work_smoke import Ledger, chromium, click, fill, fits, ready, submit
 
 
 RESULT = "#registration-result"
@@ -267,7 +267,7 @@ def main():
     exe = opts.exe.resolve(strict=True)
     print("sha256", hashlib.sha256(exe.read_bytes()).hexdigest(), flush=True)
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=True)
+        browser = chromium(pw)
         try:
             for case in cases:
                 if opts.case and case.__name__ not in opts.case:
