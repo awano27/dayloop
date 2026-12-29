@@ -1033,7 +1033,8 @@ async function act(action,id,row) {
     case 'quit':
       return ask('画面を終了しますか','この画面への接続を停止します。保存した記録は残ります。'+
         (reportEdited()&&reportCopied!==reportText?'報告の編集内容は保存されません。必要なら終了前にコピーしてください。':''),'終了する',async()=>{
-        clearInterval(timer); await api('shutdown'); sessionStorage.removeItem('session');
+        // The refresh stops once the server has answered. A request that got no answer leaves the page running.
+        await api('shutdown'); clearInterval(timer); sessionStorage.removeItem('session');
         document.body.innerHTML='<main>Dayloop を終了しました。タブを閉じてください。</main>';
       });
   }
