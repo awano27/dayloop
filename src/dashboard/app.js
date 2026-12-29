@@ -130,8 +130,22 @@ function hideToastLater() {
   clearTimeout(toastTimer);
   toastTimer=setTimeout(()=>{
     if($('status').matches(':hover,:focus-within')) return hideToastLater();
-    $('status').hidden=true;
+    toastTimer=0;
+    showOutdated();
   },toastTime);
+}
+// Why the page cannot bring the day up to date, or '' while reading the day works.
+// The notice for it stays, and comes back after any other notice, until a read works again.
+let outdated='';
+function setOutdated(why) {
+  if(why===outdated) return;
+  outdated=why;
+  showOutdated();
+}
+function showOutdated() {
+  if(toastTimer) return;
+  $('status').hidden=!outdated;
+  if(outdated) { $('status').innerHTML=`<span>${e(outdated)}</span>`; $('status').className='error'; }
 }
 function dialog(title,fields,accept,callback,back=null) {
   entryFrame=null;
@@ -222,9 +236,21 @@ async function change(action,args,message,onSaved,undo='') {
 }
 let serial=0;
 async function refresh(auto=false) {
-  const n=++serial;
-  const result=await api(auto?'snapshot':'refresh');
-  if(n!==serial || (auto && (busy || $('editor').open))) return;
+  const n=++serial, action=auto?'snapshot':'refresh';
+  let result;
+  try {
+    // Reading the day changes nothing on the server, so a read that got no answer is sent once more.
+    // Windows now and then refuses a connection that the browser opens, and that request never leaves the browser.
+    result=await api(action).catch(err=>unanswered(err)?api(action):Promise.reject(err));
+  } catch(err) {
+    // The newest read decides what the page says about itself.
+    if(n===serial) setOutdated(unanswered(err)?'接続が終了しました。Dayloopを開き直してください。':err.message);
+    if(auto) return;
+    throw err;
+  }
+  if(n!==serial) return;
+  setOutdated('');
+  if(auto && (busy || $('editor').open)) return;
   data=result;
   if(registration?.commitment&&!active().some(c=>c.id===registration.commitment.id)) registration=null;
   $('date').textContent=dateLabel(data.date);
@@ -1081,7 +1107,7 @@ timer=setInterval(async()=>{
   try {
     await refresh(true);
     if(held&&document.activeElement===document.body) $(held)?.querySelector('.fold-toggle').focus({preventScroll:true});
-  } catch { clearInterval(timer); notify('接続が終了しました。Dayloopを開き直してください。',true); }
+  } catch(err) { setOutdated(err.message); } // A fault in drawing the day leaves the old one on the page as well.
   finally { refreshing=false; }
 },30000);
 
