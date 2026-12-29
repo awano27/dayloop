@@ -117,6 +117,8 @@ async function api(action,args={}) {
   if(!res.ok || obj.error) throw Error(errorText(obj.error || '処理に失敗しました'));
   return obj;
 }
+// No reply came, or it came cut off. Whether the server handled the request is not known.
+const unanswered = err => err instanceof TypeError||err instanceof SyntaxError;
 function notify(text,error=false,undo='') {
   $('status').innerHTML=`<span>${e(text)}</span>${undo}`; $('status').className=error?'error':'';
   $('status').hidden=false;
@@ -192,7 +194,7 @@ async function change(action,args,message,onSaved,undo='') {
   try { result=await api(action,args); }
   catch(err) {
     if(action!=='undo_entry'&&args.op_id?.startsWith('entry-')) {
-      if(err instanceof TypeError||err instanceof SyntaxError) {
+      if(unanswered(err)) {
         throw Object.assign(Error('保存結果を確認できません。別の入力に切り替えず、同じ内容でもう一度登録してください。重複して登録されません。'),{unknown:true});
       }
       if(err.message.startsWith('同じ操作ID')) {

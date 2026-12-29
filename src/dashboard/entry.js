@@ -133,7 +133,7 @@ async function undoEntry(id) {
   catch(err) {
     await refresh();
     if(!entry||task(entry.task)) {
-      const lost=err instanceof TypeError||err instanceof SyntaxError;
+      const lost=unanswered(err);
       return notify(lost?'登録を取り消せませんでした。もう一度お試しください。':err.message,true,lost?btn('undo-entry','取り消す',id):'');
     }
     taken();
