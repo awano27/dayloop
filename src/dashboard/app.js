@@ -117,6 +117,8 @@ async function api(action,args={}) {
   if(!res.ok || obj.error) throw Error(errorText(obj.error || '処理に失敗しました'));
   return obj;
 }
+// No reply came, or it came cut off. Whether the server handled the request is not known.
+const unanswered = err => err instanceof TypeError||err instanceof SyntaxError;
 function notify(text,error=false,undo='') {
   $('status').innerHTML=`<span>${e(text)}</span>${undo}`; $('status').className=error?'error':'';
   $('status').hidden=false;
@@ -128,8 +130,22 @@ function hideToastLater() {
   clearTimeout(toastTimer);
   toastTimer=setTimeout(()=>{
     if($('status').matches(':hover,:focus-within')) return hideToastLater();
-    $('status').hidden=true;
+    toastTimer=0;
+    showOutdated();
   },toastTime);
+}
+// Why the page cannot bring the day up to date, or '' while reading the day works.
+// The notice for it stays, and comes back after any other notice, until a read works again.
+let outdated='';
+function setOutdated(why) {
+  if(why===outdated) return;
+  outdated=why;
+  showOutdated();
+}
+function showOutdated() {
+  if(toastTimer) return;
+  $('status').hidden=!outdated;
+  if(outdated) { $('status').innerHTML=`<span>${e(outdated)}</span>`; $('status').className='error'; }
 }
 function dialog(title,fields,accept,callback,back=null) {
   entryFrame=null;
@@ -192,7 +208,7 @@ async function change(action,args,message,onSaved,undo='') {
   try { result=await api(action,args); }
   catch(err) {
     if(action!=='undo_entry'&&args.op_id?.startsWith('entry-')) {
-      if(err instanceof TypeError||err instanceof SyntaxError) {
+      if(unanswered(err)) {
         throw Object.assign(Error('保存結果を確認できません。別の入力に切り替えず、同じ内容でもう一度登録してください。重複して登録されません。'),{unknown:true});
       }
       if(err.message.startsWith('同じ操作ID')) {
@@ -220,9 +236,21 @@ async function change(action,args,message,onSaved,undo='') {
 }
 let serial=0;
 async function refresh(auto=false) {
-  const n=++serial;
-  const result=await api(auto?'snapshot':'refresh');
-  if(n!==serial || (auto && (busy || $('editor').open))) return;
+  const n=++serial, action=auto?'snapshot':'refresh';
+  let result;
+  try {
+    // Reading the day changes nothing on the server, so a read that got no answer is sent once more.
+    // Windows now and then refuses a connection that the browser opens, and that request never leaves the browser.
+    result=await api(action).catch(err=>unanswered(err)?api(action):Promise.reject(err));
+  } catch(err) {
+    // The newest read decides what the page says about itself.
+    if(n===serial) setOutdated(unanswered(err)?'接続が終了しました。Dayloopを開き直してください。':err.message);
+    if(auto) return;
+    throw err;
+  }
+  if(n!==serial) return;
+  setOutdated('');
+  if(auto && (busy || $('editor').open)) return;
   data=result;
   if(registration?.commitment&&!active().some(c=>c.id===registration.commitment.id)) registration=null;
   $('date').textContent=dateLabel(data.date);
@@ -1005,7 +1033,8 @@ async function act(action,id,row) {
     case 'quit':
       return ask('画面を終了しますか','この画面への接続を停止します。保存した記録は残ります。'+
         (reportEdited()&&reportCopied!==reportText?'報告の編集内容は保存されません。必要なら終了前にコピーしてください。':''),'終了する',async()=>{
-        clearInterval(timer); await api('shutdown'); sessionStorage.removeItem('session');
+        // The refresh stops once the server has answered. A request that got no answer leaves the page running.
+        await api('shutdown'); clearInterval(timer); sessionStorage.removeItem('session');
         document.body.innerHTML='<main>Dayloop を終了しました。タブを閉じてください。</main>';
       });
   }
@@ -1079,7 +1108,7 @@ timer=setInterval(async()=>{
   try {
     await refresh(true);
     if(held&&document.activeElement===document.body) $(held)?.querySelector('.fold-toggle').focus({preventScroll:true});
-  } catch { clearInterval(timer); notify('接続が終了しました。Dayloopを開き直してください。',true); }
+  } catch(err) { setOutdated(err.message); } // A fault in drawing the day leaves the old one on the page as well.
   finally { refreshing=false; }
 },30000);
 
