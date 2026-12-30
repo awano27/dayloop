@@ -13,7 +13,7 @@ from pathlib import Path
 from playwright.sync_api import expect, sync_playwright
 
 from ux_close_smoke import VIEWPORT, counts, reminder_row, setup, sql, visible_controls
-from work_smoke import Ledger, click, fits
+from work_smoke import Ledger, chromium, click, fits
 
 
 NOTICE = "#reminder-notice"
@@ -228,7 +228,7 @@ def main():
         opts.shots.mkdir(parents=True, exist_ok=True)
     results = {"sha256": hashlib.sha256(exe.read_bytes()).hexdigest(), "viewport": VIEWPORT}
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = chromium(p)
         try:
             for name, test, kwargs in [
                 ("lifecycle", lifecycle, {}), ("disabled", disabled, {}),

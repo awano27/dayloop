@@ -12,7 +12,7 @@ from ux_close_smoke import shift
 from ux_draft_smoke import CANCEL, RESUME, field, interrupt_first_write, proposal
 from ux_entry_smoke import PHONE, measure, reader, tasks
 from ux_impact_smoke import comparison
-from work_smoke import Ledger, click, fill, submit
+from work_smoke import Ledger, chromium, click, fill, submit
 
 
 TODAY = date.today()
@@ -202,7 +202,7 @@ def main():
     exe = opts.exe.resolve(strict=True)
     failed = []
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = chromium(p)
         try:
             for case in opts.case or cases:
                 try:

@@ -13,7 +13,7 @@ import ux_close_smoke as closing
 import ux_entry_smoke as entry
 import ux_impact_smoke as impact
 import ux_reply_smoke as reply
-from work_smoke import Ledger
+from work_smoke import Ledger, chromium
 
 
 def stamp():
@@ -92,7 +92,7 @@ def run(exe, before, dest, judgments_only):
         ("07-phone", entry.comparison, (entry.PHONE,)), ("09", reply.reply, ()),
     ]
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = chromium(p)
         result["browser"] = browser.version
         try:
             if judgments_only:

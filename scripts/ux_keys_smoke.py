@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
-from work_smoke import Ledger, click, fill, fits, page, ready, submit
+from work_smoke import Ledger, chromium, click, fill, fits, late_close, page, ready, submit
 
 TASKS = ["週次報告を作成する", "契約書の修正案をレビューする", "採用面接の評価を書く"]
 
@@ -197,6 +197,15 @@ def escape_restores_focus(ledger, browser, shots):
         tab.keyboard.press("Escape")
         expect(start).to_be_focused()
 
+        # The event of one closing can arrive after the palette is open again. The opener is the new one's.
+        with late_close(tab):
+            palette(tab)
+            tab.keyboard.press("Escape")
+            palette(tab)
+            tab.evaluate("refresh()")
+        tab.keyboard.press("Escape")
+        expect(start).to_be_focused()
+
 
 def composing_enter_runs_nothing(ledger, browser, shots):
     with screen(ledger, browser) as tab:
@@ -290,7 +299,7 @@ if __name__ == "__main__":
     if args.shots:
         args.shots.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch()
+        browser = chromium(playwright)
         for case in CASES:
             if args.case and case.__name__ not in args.case:
                 continue

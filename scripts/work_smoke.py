@@ -13,6 +13,32 @@ from pathlib import Path
 from playwright.sync_api import expect, sync_playwright
 from worker_demo import worker_call
 
+def chromium(playwright):
+    """Chromium as Playwright starts it, except that it takes its source ports from Windows in order.
+
+    By default it asks for a random port for every connection. Windows Server 2025, which the CI runner
+    has, refuses about one such connection in 15000, and the page then reports a request that never left
+    the browser. One run of the smokes makes about 2300 connections.
+    """
+    probe = playwright.chromium.launch()
+    line = probe.new_browser_cdp_session().send("Browser.getBrowserCommandLine")["arguments"]
+    probe.close()
+    # The last --disable-features on a command line replaces the earlier ones, so Playwright's own is repeated.
+    off = [a for a in line if a.startswith("--disable-features=")][-1]
+    return playwright.chromium.launch(args=[f"{off},TcpPortRandomizationWin"])
+
+
+def poll_functions_only(tab):
+    # Playwright evaluates a bare expression again on every poll, and the page's CSP blocks that.
+    # Such a wait passes only while its condition already holds. A function is evaluated once.
+    polled = tab.wait_for_function
+
+    def wait_for_function(expression, **options):
+        assert tab.evaluate(f"typeof ({expression}) === 'function'"), f"pass a function, such as '() => {expression}'"
+        return polled(expression, **options)
+
+    tab.wait_for_function = wait_for_function
+
 
 class Ledger:
     def __init__(self, root, exe):
@@ -45,12 +71,15 @@ class Ledger:
                                    stdout=subprocess.PIPE, encoding="utf-8")
         tab = browser.new_page(locale="ja-JP", viewport={"width": width, "height": 880})
         tab.set_default_timeout(6000)
-        errors, blocked = [], []
+        poll_functions_only(tab)
+        errors, blocked, lost = [], [], []
         try:
             address = process.stdout.readline().strip()
             assert address.startswith("http://127.0.0.1:") and "#" in address
             local = address.split("#")[0]
             tab.on("pageerror", lambda err: errors.append(str(err)))
+            tab.on("requestfailed", lambda request: lost.append(f"{sent(request)} {request.failure}"))
+            tab.on("response", lambda reply: reply.ok or lost.append(f"{sent(reply.request)} {reply.status}"))
 
             def allow_local(route):
                 if route.request.url.startswith(local):
@@ -60,26 +89,48 @@ class Ledger:
                     route.abort()
 
             tab.route("**/*", allow_local)
-            tab.goto(address, wait_until="networkidle")
-            expect(tab.locator("nav [aria-current]")).to_have_count(1)
-            assert "#" not in tab.url
-            yield tab
-            assert not errors and not blocked, (errors, blocked)
-            for _ in range(8):
-                if not tab.locator("#editor").is_visible():
-                    break
-                tab.keyboard.press("Escape")
-            expect(tab.locator("#editor")).to_be_hidden()
-            page(tab, "settings")
-            click(tab, "#body [data-do=quit]")
-            submit(tab)
-            assert process.wait(timeout=5) == 0
-            assert not (self.home / "ai-audit.jsonl").exists()
+            try:
+                tab.goto(address, wait_until="networkidle")
+                expect(tab.locator("nav [aria-current]")).to_have_count(1)
+                assert "#" not in tab.url
+                yield tab
+                assert not errors and not blocked, (errors, blocked)
+                for _ in range(8):
+                    if not tab.locator("#editor").is_visible():
+                        break
+                    tab.keyboard.press("Escape")
+                expect(tab.locator("#editor")).to_be_hidden()
+                page(tab, "settings")
+                click(tab, "#body [data-do=quit]")
+                submit(tab)
+                assert process.wait(timeout=5) == 0
+                assert not (self.home / "ai-audit.jsonl").exists()
+            except BaseException as error:
+                describe(tab, error, errors, lost)
+                raise
         finally:
             tab.close()
             if process.poll() is None:
                 process.terminate()
                 process.wait(timeout=5)
+
+
+def sent(request):
+    return f"{datetime.now():%H:%M:%S} {request.method} /{request.url.rsplit('/', 1)[-1]} {(request.post_data or '')[:60]}".rstrip()
+
+
+def describe(tab, error, errors, lost):
+    # A failed expectation names one element. The log also needs which requests did not come back and
+    # what the page showed around it. The page comes last: a page that hangs would keep the rest back.
+    try:
+        print("failed:", type(error).__name__, str(error).split("\n")[0])
+        for line in errors + lost[-12:]:
+            print("  ", line)
+        print("page at failure:", tab.evaluate("""() => ({page, status: $('status').hidden ? '' : $('status').innerText,
+            dialog: $('editor').open ? [$('dialog-title').innerText, $('warning').innerText] : null,
+            focus: document.activeElement?.cloneNode(false).outerHTML, body: $('body').innerText.slice(0, 800)})"""))
+    except Exception as unreadable:
+        print("page at failure: not readable.", unreadable)
 
 
 def ready(tab):
@@ -100,6 +151,35 @@ def page(tab, key):
 def submit(tab):
     click(tab, "#submit")
     expect(tab.locator("#editor")).not_to_be_visible()
+
+
+@contextmanager
+def closing(tab):
+    # After a save the page moves focus to the result in the dialog's close event, a frame after the dialog hides.
+    # A test that goes on before that event has the focus it takes next moved away.
+    tab.evaluate("""() => {
+        window.editorClosed = false;
+        document.getElementById('editor').addEventListener('close', () => { window.editorClosed = true; }, {once: true});
+    }""")
+    yield
+    tab.wait_for_function("() => window.editorClosed")
+
+
+@contextmanager
+def late_close(tab):
+    # Chromium sends a dialog's close event with the next frame, and a busy machine draws that frame late.
+    # Inside this block the event waits, so a test can act before the page hears of the closing.
+    tab.evaluate("""() => {
+        window.lateClose = [];
+        window.holdClose = event => { event.stopImmediatePropagation(); lateClose.push(event.target); };
+        document.addEventListener('close', holdClose, true);
+    }""")
+    yield
+    tab.evaluate("""() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => {
+        document.removeEventListener('close', holdClose, true);
+        for (const dialog of lateClose) dialog.dispatchEvent(new Event('close'));
+        done();
+    })))""")
 
 
 def fill(tab, **values):
@@ -997,7 +1077,7 @@ def main():
     if opts.shots:
         opts.shots.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = chromium(p)
         try:
             for test in CASES:
                 if not opts.case or test.__name__ in opts.case:

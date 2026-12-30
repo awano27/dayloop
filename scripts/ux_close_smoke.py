@@ -11,7 +11,7 @@ from pathlib import Path
 
 from playwright.sync_api import Error, expect, sync_playwright
 
-from work_smoke import Ledger, click, fill, fits, submit
+from work_smoke import Ledger, chromium, click, fill, fits, submit
 
 
 VIEWPORT = {"width": 390, "height": 844}
@@ -383,7 +383,7 @@ def main():
         opts.shots.mkdir(parents=True, exist_ok=True)
     metrics = {"before": opts.before, "viewport": VIEWPORT, "sha256": hashlib.sha256(exe.read_bytes()).hexdigest()}
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=True)
+        browser = chromium(pw)
         try:
             for test in cases:
                 if opts.before and test not in (end_of_day, snooze):

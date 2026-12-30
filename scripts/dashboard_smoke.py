@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
+from work_smoke import chromium
 
 
 def verify_launches(exe, env, shots):
@@ -16,7 +17,7 @@ def verify_launches(exe, env, shots):
     with tempfile.TemporaryDirectory(prefix="dayloop-first-") as directory:
         isolated = dict(env, DAYLOOP_HOME=str(Path(directory, "empty")), TEMP=directory, TMP=directory)
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
+            browser = chromium(p)
             for command in ("demo", "dashboard"):
                 proc = subprocess.Popen([exe, command, "--no-open"], stdout=subprocess.PIPE,
                                         cwd=directory, env=isolated, encoding="utf-8")
@@ -103,7 +104,7 @@ def main():
             launch_url = daemon.stdout.readline().strip()
             assert launch_url.startswith("http://127.0.0.1:")
             with sync_playwright() as p:
-                browser = p.chromium.launch(headless=True)
+                browser = chromium(p)
                 tab = browser.new_page(viewport={"width": 1366, "height": 900}, locale="ja-JP")
                 tab.set_default_timeout(5000)
                 errors = []

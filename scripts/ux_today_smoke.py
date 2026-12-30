@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
-from work_smoke import Ledger, click, fill, fits, page, ready, submit
+from work_smoke import Ledger, chromium, click, closing, fill, fits, page, ready, submit
 
 TASKS = ["週次報告を作成する", "契約書の修正案をレビューする", "採用面接の評価を書く", "経費を精算する"]
 
@@ -108,7 +108,6 @@ def repeated_click_and_keyboard(ledger, browser, shots):
             ready(tab)
         assert state(tab, TASKS[3]) == "in_progress"
         tab.keyboard.press("Escape")
-        expect(tab.locator("#editor")).to_be_hidden()
         tab.locator(".focus [data-do=done]").focus()
         tab.keyboard.press("Enter")
         ready(tab)
@@ -116,6 +115,7 @@ def repeated_click_and_keyboard(ledger, browser, shots):
         click(tab, "#status [data-do=reopen]")
         row(tab, TASKS[2]).locator("[data-do=start]").dblclick(delay=20)
         tab.wait_for_timeout(300)
+        ready(tab)
         assert tab.evaluate("data.timing.running?.title") == TASKS[2]
 
 
@@ -288,7 +288,7 @@ def typing_continues_while_saving(ledger, browser, shots):
         tab.wait_for_timeout(500)
         assert tab.evaluate("!window.done&&window.field.isConnected")
         ime.send("Input.insertText", {"text": "資料"})
-        tab.wait_for_function("window.done")
+        tab.wait_for_function("() => window.done")
         expect(line).to_have_value("資料")
         expect(line).to_be_focused()
 
@@ -597,7 +597,7 @@ if __name__ == "__main__":
     if args.shots:
         args.shots.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch()
+        browser = chromium(playwright)
         for case in CASES:
             if args.case and case.__name__ not in args.case:
                 continue

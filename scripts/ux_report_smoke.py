@@ -12,7 +12,7 @@ from uuid import uuid4
 from playwright.sync_api import Error, expect, sync_playwright
 
 from ux_entry_smoke import reader
-from work_smoke import Ledger, click, fits, page, ready, submit
+from work_smoke import Ledger, chromium, click, closing, fits, page, ready, submit
 
 
 TEXT = "#report-draft"
@@ -143,13 +143,8 @@ def check_layout(tab):
 
 
 def confirm_and_return(tab, draft):
-    # The shared dialog's close handler itself can move focus after submit.
-    tab.locator("#editor").evaluate("""dialog => {
-        window.reportClosed = false;
-        dialog.addEventListener('close', () => { window.reportClosed = true; }, {once:true});
-    }""")
-    submit(tab)
-    tab.wait_for_function("window.reportClosed")
+    with closing(tab):
+        submit(tab)
     expect(draft).to_be_focused()
 
 
@@ -426,7 +421,7 @@ def main():
     exe = options.exe.resolve(strict=True)
     print("sha256", hashlib.sha256(exe.read_bytes()).hexdigest(), flush=True)
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=True)
+        browser = chromium(pw)
         try:
             for case in cases:
                 if options.case and case.__name__ not in options.case:

@@ -31,6 +31,43 @@ jobs:
           name: dayloop-windows-x64
           path: target/release/dayloop.exe
 
+  # The dashboard in headless Chromium, driving the exe that the job above built.
+  dashboard:
+    needs: windows
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dayloop-windows-x64
+          path: target/release
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: install playwright
+        run: python -m pip install -r scripts/requirements.txt
+      - name: install chromium
+        run: python -m playwright install --only-shell chromium
+      - name: dashboard smokes
+        # A step that runs out of time fails, so the logs below are still uploaded. A job that runs out is cancelled.
+        timeout-minutes: 30
+        env:
+          # The smokes keep their ledgers in the temp folder, and the browser its profile. On the runner's
+          # system drive a small write took up to 1.9 s to reach the disk, and commands ran out of time.
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: python -B scripts/run_smokes.py --jobs 3 --exe target/release/dayloop.exe
+      - name: report unit test
+        # Runs after a failed smoke too, so one run reports both.
+        if: ${{ !cancelled() }}
+        run: node --test scripts/ux_report_changes.test.cjs
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dashboard-smoke-logs
+          path: target/smoke-logs
+
   linux:
     runs-on: ubuntu-latest
     steps:

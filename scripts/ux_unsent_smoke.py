@@ -13,7 +13,7 @@ from pathlib import Path
 from playwright.sync_api import expect, sync_playwright
 
 from ux_entry_smoke import PHONE, reader, tasks
-from work_smoke import Ledger, click, fill, fits, page, ready, submit
+from work_smoke import Ledger, chromium, click, fill, fits, page, ready, submit
 
 
 PRIVATE = "架空の追記だけに含む文言"
@@ -387,7 +387,7 @@ def main():
     print("sha256", hashlib.sha256(exe.read_bytes()).hexdigest())
     failed = []
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = chromium(p)
         try:
             for name in opts.case or CASES:
                 try:
