@@ -1,7 +1,8 @@
 """Exercise the day rail, the time strip, the quiet first screen and the demo guide. Local synthetic data only."""
 import argparse
+import json
 import tempfile
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
@@ -114,6 +115,35 @@ def closing_counts_down(ledger, browser, shots):
         click(tab, "#submit")
         expect(tab.locator("#dialog-title")).to_contain_text("記録を確定")
         expect(tab.locator("#fields .closing-step")).to_have_count(0)
+
+
+def closing_goes_on_after_a_promise(ledger, browser, shots):
+    ledger.cli("add", "週次報告を作成する", "--estimate", "20")
+    now = datetime.now(timezone.utc)
+    ledger.cli("commitment", "register", "--json", json.dumps(dict(
+        counterparty="仕入先", request="納期を確認", evidence="メールで依頼", source="fixture", source_ref="ask",
+        next_check=(now + timedelta(hours=1)).isoformat(), op_id="closing-ask"), ensure_ascii=False))
+    asked, = json.loads(ledger.cli("commitment", "list"))["commitments"]
+    ledger.cli("commitment", "ingest", "--json", json.dumps(dict(
+        source="fixture", external_id="answer", kind="reply", occurred_at=now.isoformat(),
+        commitment_id=asked["id"], evidence="金曜に届きます"), ensure_ascii=False))
+    with ledger.screen(browser) as tab:
+        begin(tab)
+        click(tab, "#body [data-do=closure]")
+        left = tab.locator("#fields .closing-step")
+        expect(left).to_have_text("終業前の確認 ・ 残り 2件")
+        tab.locator("#task-action").select_option("finish_task")
+        click(tab, "#submit")
+        expect(left).to_have_text("終業前の確認 ・ 残り 1件")
+        tab.locator("#fields [name=choice]").select_option("apply")
+        click(tab, "#submit")
+        # Taking the reply leaves the promise itself to be settled.
+        expect(tab.locator("#decision")).to_be_visible()
+        expect(left).to_have_text("終業前の確認 ・ 残り 1件")
+        tab.locator("#decision").select_option("settle")
+        fill(tab, evidence="返答を読んだ")
+        click(tab, "#submit")
+        expect(tab.locator("#dialog-title")).to_contain_text("記録を確定")
 
 
 def time_strip(ledger, browser, shots):
@@ -347,7 +377,7 @@ def demo_guide_ticks(ledger, browser, shots):
         expect(guide.locator("li.done")).to_contain_text("急な依頼")
 
 
-CASES = [rail_follows_the_day, afternoon_rail, empty_day_keeps_a_current_step, closing_counts_down, time_strip,
+CASES = [rail_follows_the_day, afternoon_rail, empty_day_keeps_a_current_step, closing_counts_down, closing_goes_on_after_a_promise, time_strip,
          strip_opens_what_it_shows, focus_returns_after_the_allocation, near_deadlines_can_each_be_pressed, strip_clips_other_days, day_off_has_no_strip, blank_ledger_is_quiet, planned_ahead_is_not_blank,
          waiting_alone_shows_its_panel, demo_guide_ticks]
 

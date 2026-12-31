@@ -744,7 +744,7 @@ async function reserveReminder(c) {
   node.focus();
   node.scrollIntoView({block:'nearest'});
 }
-async function promiseDialog(c) {
+async function promiseDialog(c,closeDate) {
   if(!c||!isActive(c)) return notify('この依頼は確認済みです。相手待ちの一覧を更新してください。');
   const op_id=newId();
   const limit=data.capacity.deadlines.filter(d=>d.latest&&d.commitment_ids.includes(c.id)).map(d=>d.latest).sort()[0];
@@ -768,9 +768,11 @@ async function promiseDialog(c) {
     ${limit?`<p class="alert" id="limit-advice">最終受領は ${e(limit)} です。${next?'それより前に確認してください。':'次に確認できる時刻では間に合いません。今すぐ受領状況を確認し、提出先に相談してください。'}</p>`:''}
     ${input('next','次回確認',`type="datetime-local" required value="${next}" min="${localInput(new Date(earliest))}"`)}
     ${c.status==='waiting'?input('reply_due','相手の返答期限（未定なら空欄）',`type="datetime-local" value="${originalDue}"`):''}${evidence}`,
-    '確認して記録',f=>change('commitment_check',{op_id,commitment_id:c.id,expected_revision:c.revision,confirmed:true,action:f.action,
+    '確認して記録',async f=>{await change('commitment_check',{op_id,commitment_id:c.id,expected_revision:c.revision,confirmed:true,action:f.action,
       evidence:f.evidence,...(f.action==='defer'?{next_check:new Date(f.next).toISOString()}:{}),
-      ...(f.action==='defer'&&f.reply_due!==undefined&&f.reply_due!==originalDue?{reply_due:f.reply_due?new Date(f.reply_due).toISOString():null}:{})},'約束を更新しました'));
+      ...(f.action==='defer'&&f.reply_due!==undefined&&f.reply_due!==originalDue?{reply_due:f.reply_due?new Date(f.reply_due).toISOString():null}:{})},'約束を更新しました');
+      if(closeDate) await closure(closeDate);
+    });
   showMonitor($('reminder-notice'),monitor);
   if(limit) {
     const field=$('form').elements.next, advice=$('limit-advice'), original=advice.textContent;
@@ -778,7 +780,7 @@ async function promiseDialog(c) {
       '最終受領 '+limit+' までに確認が間に合いません。先に提出先への相談を検討してください。':original;};
   }
 }
-function updateDialog(q) {
+function updateDialog(q,closeDate) {
   const apply=q.options[1],reject=q.options[2];
   const options=active().map(c=>`<option value="${e(c.id)}">${e(c.counterparty)} / ${e(c.request)}（版 ${e(c.revision)}）</option>`).join('');
   const target=promise(apply.args.commitment_id);
@@ -808,6 +810,7 @@ function updateDialog(q) {
       if(opt.needs.includes('expected_revision')) args.expected_revision=promise(args.commitment_id)?.revision??0;
       if(reply&&f.choice==='apply') args.received_items=readReplyItems(promise(args.commitment_id));
       await change('commitment_apply',args,'提案への判断を記録しました');
+      if(closeDate) await closure(closeDate);
     });
   if(reply&&$('form').elements.target instanceof HTMLSelectElement) {
     $('form').elements.target.onchange=event=>{
@@ -878,8 +881,8 @@ async function closure(date) {
   if(q) {
     const t=view.open.find(item=>item.id===q.target_id);
     const shown=t?[taskDialog(t,q.kind==='waiting_task'?q.options[0].args.expected_links:null,date)]:
-      q.kind==='commitment_check'?[await promiseDialog(promise(q.target_id))]:
-      q.kind==='commitment_update'?[updateDialog(q)]:null;
+      q.kind==='commitment_check'?[await promiseDialog(promise(q.target_id),date)]:
+      q.kind==='commitment_update'?[updateDialog(q,date)]:null;
     if(shown) {
       // One question shows at a time, so the dialog says how many are left before the day can close.
       const left=`<p class="closing-step">${date===data.date?'終業前の確認':e(shortDay(date))+' の確認'} ・ 残り ${view.questions.length}件</p>`;
