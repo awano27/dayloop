@@ -195,6 +195,77 @@ def strip_opens_what_it_shows(ledger, browser, shots):
             expect(tab.locator("#editor")).to_be_hidden()
 
 
+def focus_returns_after_the_allocation(ledger, browser, shots):
+    with ledger.screen(browser, "demo") as tab:
+        opener = tab.locator("#progress-panel .row [data-do=replan]")
+        for key in ("Enter", None):
+            opener.focus()
+            tab.keyboard.press(key) if key else opener.click()
+            expect(tab.locator("#dialog-title")).to_have_text("残り時間の使い方")
+            ready(tab)
+            tab.keyboard.press("Escape")
+            expect(tab.locator("#editor")).to_be_hidden()
+            expect(opener).to_be_focused()
+
+        # The same after an estimate was saved on the way.
+        ledger.attach_demo()
+        ledger.cli("add", "見積のない仕事")
+        opener.click()
+        click(tab, "#fields [data-do=estimate]")
+        fill(tab, minutes=25)
+        click(tab, "#submit")
+        expect(tab.locator("#dialog-title")).to_have_text("残り時間の使い方")
+        tab.keyboard.press("Escape")
+        expect(tab.locator("#editor")).to_be_hidden()
+        expect(opener).to_be_focused()
+
+
+def near_deadlines_can_each_be_pressed(ledger, browser, shots):
+    def draw(tab, *minutes):
+        """Put the demo's deadline on the strip at each of these minutes of the day. Returns the marks."""
+        tab.evaluate("""minutes => {
+            const day = new Date(data.date + 'T00:00').getTime(), known = data.capacity.deadlines[0];
+            window.known ??= known;
+            data.capacity.deadlines = minutes.map((m, n) => ({...window.known, artifact: '資料' + n, deadline: new Date(day + m * 60000).toISOString()}));
+            document.querySelector('.timeline').outerHTML = dayTimeline().split('<p class="legend"')[0];
+            placeTimeline();
+        }""", minutes)
+        return tab.locator(".timeline .due")
+
+    def pressed(tab, mark, offset):
+        box = mark.bounding_box()
+        return tab.evaluate("([x,y]) => [...document.querySelectorAll('.timeline .due')].indexOf(document.elementFromPoint(x,y).closest('.due'))",
+                            [box["x"] + box["width"] / 2 + offset, box["y"] + 9])
+
+    with ledger.screen(browser, "demo") as tab:
+        per_minute = tab.locator(".timeline").bounding_box()["width"] / 540
+        # 16 px apart. Each triangle is 10 px wide, and all of it opens its own deadline.
+        marks = draw(tab, 900, 900 + round(16 / per_minute))
+        for n in (0, 1):
+            assert [pressed(tab, marks.nth(n), x) for x in (-4, 0, 4)] == [n] * 3, n
+            expect(marks.nth(n)).to_have_attribute("data-do", "delivery")
+
+        # A few px apart the triangles cover each other, so either one names both and opens the whole allocation.
+        marks = draw(tab, 900 + round(5 / per_minute), 900)
+        for n in (0, 1):
+            expect(marks.nth(n)).to_have_attribute("data-do", "replan")
+            for name in ("資料0", "資料1"):
+                assert name in marks.nth(n).get_attribute("title")
+        expect(tab.locator(".timeline .due[tabindex='0']")).to_have_count(1)
+        # With more room on the strip they come apart again when the window changes, and join again with less.
+        for width, size, stops, opens in (("3000px", 1300, 2, "delivery"), ("", 1280, 1, "replan"), ("3000px", 1300, 2, "delivery")):
+            tab.evaluate("width => { document.querySelector('.timeline').style.width = width; }", width)
+            tab.set_viewport_size({"width": size, "height": 880})
+            expect(tab.locator(".timeline .due[tabindex='0']")).to_have_count(stops)
+            expect(marks.nth(1)).to_have_attribute("data-do", opens)
+        for n in (0, 1):
+            expect(marks.nth(n)).to_have_attribute("data-do", "delivery")
+
+        tab.set_viewport_size({"width": 1280, "height": 880})
+        draw(tab, 900 + round(5 / per_minute), 900).nth(1).click()
+        expect(tab.locator("#dialog-title")).to_have_text("残り時間の使い方")
+
+
 def strip_clips_other_days(ledger, browser, shots):
     with ledger.screen(browser, "demo") as tab:
         drawn = tab.evaluate("""() => {
@@ -277,7 +348,7 @@ def demo_guide_ticks(ledger, browser, shots):
 
 
 CASES = [rail_follows_the_day, afternoon_rail, empty_day_keeps_a_current_step, closing_counts_down, time_strip,
-         strip_opens_what_it_shows, strip_clips_other_days, day_off_has_no_strip, blank_ledger_is_quiet, planned_ahead_is_not_blank,
+         strip_opens_what_it_shows, focus_returns_after_the_allocation, near_deadlines_can_each_be_pressed, strip_clips_other_days, day_off_has_no_strip, blank_ledger_is_quiet, planned_ahead_is_not_blank,
          waiting_alone_shows_its_panel, demo_guide_ticks]
 
 if __name__ == "__main__":
