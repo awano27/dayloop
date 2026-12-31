@@ -4,6 +4,7 @@ kbd { display:inline-block; min-width:22px; padding:1px 6px; border:1px solid va
 #palette { width:min(600px,94vw); margin-top:11vh; padding:0; max-height:80dvh; overflow:hidden }
 #palette[open] { display:flex; flex-direction:column }
 #palette-input:not([type=checkbox]) { flex:none; margin:0; padding:17px 22px; border:0; border-bottom:1px solid var(--line); border-radius:0; background:transparent; font-size:16px }
+#body [data-row]:focus-visible { outline:3px solid var(--focus-ring); outline-offset:3px }
 #palette-input:focus-visible { outline:none; border-bottom-color:var(--green); box-shadow:0 1px 0 var(--green) }
 #palette-list { flex:1; min-height:0; max-height:462px; overflow-y:auto; padding:6px 10px }
 #palette-list [role=group]>small { display:block; padding:10px 12px 4px; font-size:12px; font-weight:600 }

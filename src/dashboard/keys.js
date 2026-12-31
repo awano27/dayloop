@@ -35,7 +35,25 @@ function paletteCommands() {
     if(ready) addTask('done','を完了');
     addTask('edit-task','の操作');
   }
+  // Work outside today is changed on its own page, so these only lead there.
+  const addRow=(group,x,at,hint)=>add(group,'row-'+x.id,`「${x.title}」を表示`,()=>showRow(at,x.id),{hint});
+  for(const c of active()) add('相手待ち','promise-'+c.id,`「${c.request}」の確認`,()=>act('promise',c.id),{hint:c.counterparty});
+  for(const c of data.candidates) addRow('受信箱の候補',c,'inbox','');
+  for(const t of data.backlog) addRow('未計画の仕事',t,'inbox',taskMeta(t));
+  const listed=new Set([...data.tasks,...data.backlog].map(t=>t.id));
+  for(const t of data.portfolio.tasks) {
+    if(isOpen(t)&&!listed.has(t.id)) addRow('ほかの日の仕事',t,'forecast',forecastDayLabel(t.plan_date));
+  }
   return list;
+}
+async function showRow(at,id) {
+  await showPage(at);
+  const row=[...document.querySelectorAll('#body [data-row]')].find(x=>x.dataset.row===id);
+  if(!row) throw Error('仕事の状態が変わりました。一覧を確認してください。');
+  const fold=row.closest('details');
+  if(fold) fold.open=true;
+  row.focus({preventScroll:true});
+  row.scrollIntoView({block:'center'});
 }
 async function onToday(id,run) {
   if(page!=='today') {
