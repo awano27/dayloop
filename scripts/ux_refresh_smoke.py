@@ -203,6 +203,80 @@ def a_lost_first_load_is_sent_again(ledger, browser):
         release()
 
 
+FAILED = "読み込めませんでした"
+
+
+def the_refresh_button_loads_a_page_that_never_loaded(ledger, browser):
+    with screen(ledger, browser) as tab:
+        loads, release = meet(tab, "refresh")
+        tab.reload(wait_until="networkidle")
+        expect(tab.locator("#body")).to_contain_text(FAILED)
+        up(tab, ENDED)
+        expect(tab.locator("#refresh svg")).to_be_visible()
+        click(tab, "#refresh")
+        until(tab, lambda: len(loads) == 4, "the second load")
+        expect(tab.locator("#body")).to_contain_text(FAILED)
+        release()
+
+        # Pressed while a load is under way, the button starts no second one.
+        waiting, release = hold(tab, "refresh")
+        click(tab, "#refresh")
+        until(tab, lambda: waiting, "the load")
+        click(tab, "#refresh")
+        expect(tab.locator("#editor")).to_be_hidden()
+        waiting[0].continue_()
+        expect(row(tab, "見積書を確認する")).to_be_visible()
+        until(tab, lambda: not tab.evaluate("starting"), "the end of the load")
+        expect(tab.locator("#editor")).to_be_hidden()
+        expect(tab.locator("#status")).to_be_hidden()
+        release()
+
+
+def going_back_during_the_first_load_introduces_nothing(ledger, browser):
+    with screen(ledger, browser) as tab:
+        page(tab, "settings")
+        waiting, release = hold(tab, "refresh")
+        tab.reload(wait_until="commit")
+        until(tab, lambda: waiting, "the first load")
+        # The page before it asks for the day as well. That newer read fails, and the first one answers late.
+        tab.evaluate("() => { history.back(); }")
+        up(tab, "Failed to fetch")
+        waiting[0].continue_()
+        until(tab, lambda: not tab.evaluate("starting"), "the end of the load")
+        expect(tab.locator("#editor")).to_be_hidden()
+        release()
+        run(tab, TICK)
+        expect(row(tab, "見積書を確認する")).to_be_visible()
+        expect(tab.locator("#editor")).to_be_hidden()
+
+
+def a_page_whose_own_read_failed_is_loaded_again(ledger, browser):
+    with ledger.screen(browser) as tab:
+        page_reads, release = meet(tab, "history")
+        tab.evaluate("() => { history.replaceState({page: 'settings'}, '', '/'); }")
+        tab.reload(wait_until="networkidle")
+        expect(tab.locator("#body")).to_contain_text(FAILED)
+        assert page_reads == ["history"], page_reads
+        release()
+        click(tab, "#refresh")
+        expect(tab.locator("#dialog-title")).to_have_text("Dayloop を始める")
+
+
+def a_page_that_never_loaded_recovers_by_itself(ledger, browser):
+    with ledger.screen(browser) as tab:
+        now = time.time()
+        tab.clock.install(time=now)
+        tab.clock.pause_at(now + 10)
+        loads, release = meet(tab, "refresh")
+        tab.reload(wait_until="networkidle")
+        expect(tab.locator("#body")).to_contain_text(FAILED)
+        expect(tab.locator("#editor")).to_be_hidden()
+        release()
+        run(tab, TICK)
+        # A ledger without any record still gets its introduction.
+        expect(tab.locator("#dialog-title")).to_have_text("Dayloop を始める")
+
+
 def a_lost_save_is_not_sent_again(ledger, browser):
     with screen(ledger, browser) as tab:
         saves, release = meet(tab, "finish_task")
@@ -251,6 +325,8 @@ def a_quit_that_got_no_answer_leaves_the_refresh_running(ledger, browser):
 CASES = [a_lost_refresh_is_sent_again, a_server_that_stopped_is_reported_until_it_answers,
          the_notice_comes_back_after_another_one, a_failure_that_a_newer_refresh_overtook_is_dropped,
          an_answer_that_a_newer_failure_overtook_is_dropped, a_lost_first_load_is_sent_again,
+         the_refresh_button_loads_a_page_that_never_loaded, going_back_during_the_first_load_introduces_nothing,
+         a_page_whose_own_read_failed_is_loaded_again, a_page_that_never_loaded_recovers_by_itself,
          a_lost_save_is_not_sent_again, an_error_from_the_server_is_shown_as_it_is,
          a_quit_that_got_no_answer_leaves_the_refresh_running]
 
