@@ -129,8 +129,7 @@ def run(ledger, browser, shots, width):
                     later = date.today() + timedelta(days=1)
                     fill(tab, next=f"{later}T15:00")
                 fill(tab, evidence="架空の終業時確認")
-                submit(tab)
-                click(tab, close)
+                click(tab, "#submit")
             else:
                 raise AssertionError((title, tab.locator("#fields").inner_text()))
         expect(tab.locator("#dialog-title")).to_have_text("今日の記録を確定")
