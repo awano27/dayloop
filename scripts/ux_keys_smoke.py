@@ -121,6 +121,50 @@ def task_commands_work_anywhere(ledger, browser, shots):
         expect(tab.locator("#dialog-title")).to_have_text(TASKS[0])
 
 
+def work_outside_today_is_found(ledger, browser, shots):
+    ledger.cli("add", "来月の企画を考える", "--backlog")
+    ledger.cli("wait", "単価の回答", "--who", "調達部", "--check", "明日15時")
+    note = ledger.root / "定例.md"
+    note.write_text("TODO: 仕様を決める\n", encoding="utf-8")
+    ledger.cli("intake", "note", str(note))
+    with screen(ledger, browser) as tab:
+        for text, title, key in (("企画", "来月の企画を考える", "inbox"), ("仕様を", "仕様を決める", "inbox")):
+            page(tab, "today")
+            palette(tab, text)
+            assert options(tab) == [f"「{title}」を表示"], options(tab)
+            tab.keyboard.press("Enter")
+            on_page(tab, key)
+            shown = tab.locator(".item:focus")
+            expect(shown).to_contain_text(title)
+            expect(shown).to_be_in_viewport()
+        fits(tab, "palette-found", shots)
+        # By the person asked as well as by the request.
+        for text in ("単価", "調達部"):
+            palette(tab, text)
+            assert options(tab) == ["「単価の回答」の確認"], options(tab)
+            tab.keyboard.press("Enter")
+            expect(tab.locator("#dialog-title")).to_have_text("単価の回答")
+            ready(tab)
+            tab.keyboard.press("Escape")
+            expect(tab.locator("#editor")).to_be_hidden()
+
+
+def work_of_another_day_is_found(ledger, browser, shots):
+    add_tasks(ledger)
+    with screen(ledger, browser) as tab:
+        click(tab, ".item.task [data-do=edit-task]")
+        title = tab.locator("#dialog-title").inner_text()
+        tab.locator("#fields select").first.select_option("carry_over")
+        for field in tab.locator("#fields [name=reason]").all():
+            field.fill("明日に回す")
+        submit(tab)
+        palette(tab, title)
+        assert options(tab) == [f"「{title}」を表示"], options(tab)
+        tab.keyboard.press("Enter")
+        on_page(tab, "forecast")
+        expect(tab.locator("#forecast-dependencies .item:focus")).to_contain_text(title)
+
+
 def double_click_runs_one_command(ledger, browser, shots):
     add_tasks(ledger)
     with screen(ledger, browser) as tab:
@@ -286,7 +330,8 @@ def narrow(ledger, browser, shots):
         tab.keyboard.press("Escape")
 
 
-CASES = [palette_navigates, arrows_wrap, task_commands_work_anywhere, double_click_runs_one_command,
+CASES = [palette_navigates, arrows_wrap, task_commands_work_anywhere, work_outside_today_is_found,
+         work_of_another_day_is_found, double_click_runs_one_command,
          only_what_the_page_offers, closed_day, escape_restores_focus, composing_enter_runs_nothing,
          single_keys, nothing_while_a_dialog_is_open, narrow]
 

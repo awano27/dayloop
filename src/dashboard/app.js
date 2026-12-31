@@ -40,7 +40,8 @@ const newId = () => crypto.randomUUID();
 const navGroups = [['毎日',['today','inbox','wait','forecast']],['記録',['report','retro','decisions']],['AI・設定',['jobs','rules','settings']]];
 const isPage = id => Object.hasOwn(pages,id);
 let data, page=isPage(history.state?.page)?history.state.page:'today', busy=false, refreshing=false, toastTimer, submitDialog, reviewDate;
-let opener, dialogBack, afterCloseFocus;
+let opener, pressed, dialogBack, afterCloseFocus;
+const controlOf = el => ({data:{...el?.dataset},text:el?.textContent});
 history.replaceState({page},'','/');
 function goTo(id) {
   if(id!==page) history.pushState({page:id},'','/');
@@ -93,10 +94,10 @@ $('editor').addEventListener('close',()=>{
   if(now!==document.body&&!$('editor').contains(now)) return;
   const controls=[...document.querySelectorAll('button[data-do]')].filter(b=>!b.closest('dialog'));
   // The time strip repeats actions that rows and panels also offer, so the same data set wins over the same action.
-  const keys=Object.keys(opener||{});
-  const twin=b=>Object.keys(b.dataset).length===keys.length&&keys.every(key=>b.dataset[key]===opener[key]);
-  const alike=b=>b.dataset.do===opener?.do&&b.dataset.id===opener?.id;
-  const prior=controls.find(twin)||controls.find(b=>alike(b)&&!b.closest('.timeline'))||controls.find(alike);
+  const {data:was,text}=opener||controlOf(), keys=Object.keys(was);
+  const twin=b=>Object.keys(b.dataset).length===keys.length&&keys.every(key=>b.dataset[key]===was[key]);
+  const alike=b=>b.dataset.do===was.do&&b.dataset.id===was.id;
+  const prior=controls.find(b=>twin(b)&&b.textContent===text)||controls.find(twin)||controls.find(b=>alike(b)&&!b.closest('.timeline'))||controls.find(alike);
   (prior||document.querySelector('nav [aria-current]'))?.focus({preventScroll:true});
 });
 const active = () => data.commitments.filter(isActive).sort((a,b)=>new Date(a.next_check)-new Date(b.next_check));
@@ -158,7 +159,9 @@ function dialog(title,fields,accept,callback,back=null) {
   $('submit').disabled=busy;
   submitDialog=callback;
   if(!$('editor').open) {
-    opener={...document.activeElement?.dataset};
+    // A refresh on the way here can have replaced the button that was pressed.
+    const from=document.activeElement;
+    opener=from&&from!==document.body?controlOf(from):pressed;
     $('editor').showModal();
   }
   $('editor').scrollTop=0;
@@ -176,8 +179,9 @@ function issue(err) {
   }
   else notify(err.message,true);
 }
-async function exclusive(fn) {
+async function exclusive(fn,from=document.activeElement) {
   if (busy) return;
+  if(!$('editor').open) pressed=controlOf(from);
   busy=true; document.body.setAttribute('aria-busy','true'); $('submit').disabled=true;
   try { await fn(); } catch(err) { issue(err); }
   finally {
@@ -234,7 +238,7 @@ async function change(action,args,message,onSaved,undo='') {
   notify(result.journal_warning || message, !!result.journal_warning, undo);
   return result;
 }
-let serial=0;
+let serial=0, drawn=false;
 async function refresh(auto=false) {
   const n=++serial, action=auto?'snapshot':'refresh';
   let result;
@@ -255,7 +259,6 @@ async function refresh(auto=false) {
   if(registration?.commitment&&!active().some(c=>c.id===registration.commitment.id)) registration=null;
   $('date').textContent=dateLabel(data.date);
   $('heading').textContent=page==='today'?'今日の仕事':pages[page];
-  $('refresh').innerHTML=icon('refresh');
   const counts={inbox:data.candidates.length,wait:due().length+updates().length,
     jobs:Object.values(data.brief.jobs).filter(j=>jobForReview(j)||['returned','failed'].includes(j.state)).length};
   const navHTML=navGroups.map(([name,ids])=>`<div role="group" aria-label="${name}"><small aria-hidden="true">${name}</small>${ids.map(k=>
@@ -286,6 +289,7 @@ async function refresh(auto=false) {
     const caret=line&&[line.selectionStart,line.selectionEnd];
     $('nav').innerHTML=navHTML;
     $('body').innerHTML=(page==='today'?'':registrationPanel()+replyPanel(true))+body;
+    drawn=true;
     if($('today-line')) $('today-line').value=todayLine;
     bindTodayEntry();
     keepRowHeights();
@@ -494,9 +498,9 @@ function syncStatus() {
   return recent().map(s=>`<p class="muted">${e(s.source)}　${badge(labels[s.status]||s.status,s.status!=='success')}　${e(fmt(s.at))}</p>`).join('')||empty('取込の記録はありません。');
 }
 function inboxPage() {
-  const candidates=data.candidates.map(c=>`<div class="item"><div class="title"><strong>${e(c.title)}</strong>
+  const candidates=data.candidates.map(c=>`<div class="item" data-row="${e(c.id)}" tabindex="-1"><div class="title"><strong>${e(c.title)}</strong>
     <small>${e(deliveryOrigin(c))} ・ ${c.age_days}日経過</small></div>${candidateDelivery(c)}${closed()?'':btn('compare-candidate','影響を試算',c.id)+btn('accept','今日に追加',c.id)}${btn('backlog','未計画へ',c.id)}${btn('reject','却下',c.id)}</div>`);
-  const backlog=data.backlog.map(t=>`<div class="item"><div class="title"><strong>${e(t.title)}</strong><small>${e(taskMeta(t))}</small></div>
+  const backlog=data.backlog.map(t=>`<div class="item" data-row="${e(t.id)}" tabindex="-1"><div class="title"><strong>${e(t.title)}</strong><small>${e(taskMeta(t))}</small></div>
     ${isBlocked(t)?badge('相手待ち',true):closed()?'':btn('schedule',t.carried_from?'再開する':'今日に追加',t.id)}</div>`);
   return `<section><h2>新しい候補　${candidates.length}</h2>${candidates.join('')||empty('確認待ちの候補はありません。')}</section>
     <section><h2>未計画　${backlog.length}</h2>${backlog.join('')||empty('未計画の仕事はありません。')}</section>
@@ -1049,7 +1053,8 @@ document.addEventListener('click',event=>{
   const b=event.target.closest('button[data-do]');
   if(!b) return;
   if(b.dataset.do==='cancel') { cancelDialog(); return; }
-  if(!data && b.dataset.do!=='refresh') return;
+  if(!drawn&&b.dataset.do==='refresh') { start(); return; }
+  if(!data) return;
   const {do:action,id=''}=b.dataset;
   // These actions put another button under the pointer. A double click must not press it.
   const {timeStamp:at,clientX:x,clientY:y}=event;
@@ -1060,7 +1065,7 @@ document.addEventListener('click',event=>{
   const order=openRows().map(x=>x.dataset.id), place=order.indexOf(id);
   const rowTop=()=>[...document.querySelectorAll('[data-task]')].find(r=>r.dataset.task===id)?.getBoundingClientRect().top;
   const top=b.closest('[data-task]')&&rowTop();
-  exclusive(()=>act(action,id,b.closest('[data-task]'))).then(()=>{
+  exclusive(()=>act(action,id,b.closest('[data-task]')),b).then(()=>{
     if(top!=null&&followUp[action]&&rowTop()!=null) {
       // The guidance card above can change its height. Keep the rows under the pointer.
       window.scrollBy({top:rowTop()-top,behavior:'instant'});
@@ -1089,18 +1094,35 @@ document.addEventListener('change',event=>{
     }
   }
 });
-refresh().then(()=>{
-  if(!data?.initialized&&!data?.demo&&!data?.tasks.length&&!data?.commitments.length&&!data?.backlog.length&&!data?.candidates.length&&!data?.portfolio.deliveries.length) {
+// Shows the page for the first time. Until that has worked, the refresh button and the timer try it again.
+let starting=false;
+async function start() {
+  if(starting) return;
+  starting=true;
+  try {
+    await refresh();
+    // A newer refresh can have overtaken this one before anything was shown.
+    if(drawn&&!$('editor').open) introduce();
+  } catch(err) {
+    if(!drawn) $('body').textContent='読み込めませんでした。更新ボタンでもう一度読み込めます。直らない場合は Dayloop を開き直してください。';
+    if(!outdated) issue(err);
+  } finally { starting=false; }
+}
+function introduce() {
+  if(!data.initialized&&!data.demo&&!data.tasks.length&&!data.commitments.length&&!data.backlog.length&&!data.candidates.length&&!data.portfolio.deliveries.length) {
     dialog('Dayloop を始める',`<h3>このPCで仕事を管理します</h3>
       <p>最初は外部サービスやAIに接続しません。後から設定で変更できます。</p>
       <p class="muted">① 今日の仕事を登録　② 依頼の返答を確認　③ 終業前に日誌を保存</p>
       ${btn('onboard','業務連携・AI 支援の範囲を選ぶ','','plain')}`,'ローカルで始める',
       ()=>change('permissions',{confirmed:true,settings:{sources:[],ai_endpoint:null,body:false}},'ローカルで開始しました'));
   }
-}).catch(err=>{ $('body').textContent='読み込めませんでした。Dayloop を開き直してください。';issue(err); });
+}
+$('refresh').innerHTML=icon('refresh');
+start();
 const heldFold = () => document.activeElement?.matches('.fold-toggle')?document.activeElement.closest('.fold').id:null;
 timer=setInterval(async()=>{
   if(busy||refreshing||document.hidden) return;
+  if(!drawn) return start();
   if($('editor').open&&$('reminder-notice')) return updateMonitor($('reminder-notice'));
   if($('editor').open||!['today','wait'].includes(page)||document.activeElement?.closest('#body')&&!heldFold()) return;
   refreshing=true;

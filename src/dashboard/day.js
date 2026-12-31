@@ -77,7 +77,7 @@ function dayTimeline() {
   const clock=m=>`${String(Math.floor(m/60)).padStart(2,'0')}:${String(m%60).padStart(2,'0')}`;
   const at=minutesToday(planningNow()), nowShown=!closed()&&at!=null&&at>=from&&at<=to;
   const dues=cap.deadlines.map(d=>({id:d.id,at:minutesToday(d.deadline),label:`${d.recipient} / ${d.artifact}`}))
-    .filter(d=>d.at!=null&&d.at>=0&&d.at<1440).map(d=>({...d,pin:Math.min(Math.max(d.at,from),to)}));
+    .filter(d=>d.at!=null&&d.at>=0&&d.at<1440).map(d=>({...d,pin:Math.min(Math.max(d.at,from),to)})).sort((a,b)=>a.at-b.at);
   // Deadlines on one spot share a mark, or only the last one could be pressed.
   const flags=[...new Set(dues.map(d=>d.pin))].map(pin=>dues.filter(d=>d.pin===pin));
   const step=to-from>600?120:60;
@@ -107,6 +107,7 @@ function placeTimeline() {
     const from=Number(strip.dataset.from), length=Number(strip.dataset.to)-from;
     const share=m=>`${(Number(m)-from)/length*100}%`;
     for(const mark of strip.querySelectorAll('[data-at]')) mark.style.left=share(mark.dataset.at);
+    placeDeadlines(strip,length);
     for(const span of strip.querySelectorAll('.lane [data-from]')) {
       span.style.left=share(span.dataset.from);
       span.style.width=`${(span.dataset.to-span.dataset.from)/length*100}%`;
@@ -114,6 +115,30 @@ function placeTimeline() {
       span.classList.toggle('slim',span.offsetWidth<24);
     }
   }
+}
+// A deadline's mark is 24 px wide to press, less where another one is near. Marks that cover each other
+// all open the whole allocation, because a press cannot tell which one was meant.
+function placeDeadlines(strip,length) {
+  const width=strip.clientWidth, marks=[...strip.querySelectorAll('.due')];
+  if(!width) return;
+  const x=marks.map(mark=>Number(mark.dataset.at)/length*width);
+  const covered=i=>i>0&&x[i]-x[i-1]<12;
+  for(const mark of marks) mark.own??={do:mark.dataset.do,id:mark.dataset.id,text:mark.title};
+  marks.forEach((mark,i)=>{
+    let first=i, last=i;
+    while(covered(first)) first--;
+    while(covered(last+1)) last++;
+    const alone=first===last, text=marks.slice(first,last+1).map(m=>m.own.text).join('、');
+    mark.dataset.do=alone?mark.own.do:'replan';
+    mark.dataset.id=alone?mark.own.id:'';
+    mark.title=text;
+    mark.setAttribute('aria-label',text);
+    // One stop for the Tab key is enough for all of them.
+    mark.tabIndex=i===first?0:-1;
+    const room=Math.min(24,x[i]-(x[first-1]??-Infinity),(x[last+1]??Infinity)-x[i]);
+    mark.style.width=room+'px';
+    mark.style.marginLeft=-room/2+'px';
+  });
 }
 window.addEventListener('resize',placeTimeline);
 // A folded panel has no width, so its strip is measured again when it opens.

@@ -108,7 +108,7 @@ function forecastDependencies(deps) {
     ${tasks.map(t=>{
       const r=rows.get(t.id),error=deps.errors?.[t.id];
       const names=(r?.predecessor_ids||[]).map(id=>byId.get(id)?.title||r.predecessor_titles?.[id]||id);
-      return `<div class="item">
+      return `<div class="item" data-row="${e(t.id)}" tabindex="-1">
         <div class="title"><strong>${e(t.title)}</strong>
           <small>${e(forecastDayLabel(t.plan_date))} ・ ${e(t.id.slice(-8))} ・ ${forecastRules(t.id,r).continuous?'連続':'分割可'}</small>
           ${names.length?`<p>先に　${e(names.join('、'))}</p>`:''}
